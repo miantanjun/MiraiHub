@@ -30,11 +30,14 @@ from admin.db import SessionLocal
 from admin.platform import shared
 from admin.platform.xingchi.core import client
 from admin.platform.xingchi.services import accounts as xaccounts
+from admin.platform.xingchi.services import history
 
 logger = logging.getLogger("admin.platform.xingchi.gateway")
 
 PLATFORM = "xingchi"
 MAX_ATTEMPTS = 3
+#: 命中「会话轮次上限」后，最多再折叠这么多次（预算每次都折半，两轮足够收敛）。
+MAX_TIGHTEN = 2
 
 PATHS = frozenset({
     "/v1/responses",
@@ -494,6 +497,38 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None)
                 pass
 
 
+async def _open_upstream(key: str, body: dict):
+    """打开上游流；被「会话轮次上限」拒绝时折叠历史后重开。
+
+    星驰的 `/v1/responses` 没有服务端会话（`previous_response_id` 不可用），
+    它按**本次请求体里的条目数**现数轮次：一条工具密集的任务，`user` 消息只有
+    1 条，但 `function_call` 条目早就破百，client 看到的就是「当前会话已回复
+    100 轮」——跑到一半突然不能调工具，只能文字回复。
+
+    这里做两件事（细节见 `services/history.py`）：
+
+    1. 发之前先按预算折叠（默认 90 条），把较早的历史原样封进一条 user 消息；
+    2. 万一仍被拒，从上游报错里读出它数的数字，把预算折半再发一次。
+
+    返回 `(resp, 实际发送的 body)` —— 后者可能已被折叠，排障时对得上账。
+    """
+    packed = history.pack(body)
+    for attempt in range(MAX_TIGHTEN + 1):
+        try:
+            resp = await asyncio.to_thread(
+                client.open_stream, "/v1/responses", packed, key
+            )
+            return resp, packed
+        except client.UpstreamError as exc:
+            # 只有 400 且错误里确实有轮次数字时才值得折；其余照原样抛给上层
+            stricter = (history.tighten(exc.body, packed)
+                        if exc.status == 400 and attempt < MAX_TIGHTEN else None)
+            if stricter is None:
+                raise
+            packed = stricter
+    raise RuntimeError("unreachable")
+
+
 async def _forward(request, path: str, body: dict, *, mode: str) -> object:
     db = SessionLocal()
     tried: set[int] = set()
@@ -525,9 +560,7 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                 # 客户端要非流式时在下面聚合，不把这条约束外泄。
                 upstream_body["stream"] = True
             try:
-                resp = await asyncio.to_thread(
-                    client.open_stream, "/v1/responses", upstream_body, key
-                )
+                resp, upstream_body = await _open_upstream(key, upstream_body)
             except client.UpstreamError as exc:
                 last_error = f"{exc.status} {exc.body[:120]}"
                 if exc.status in _SWITCH_STATUS:
