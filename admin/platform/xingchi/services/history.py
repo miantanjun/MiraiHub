@@ -232,7 +232,7 @@ def _fold_message(old: list) -> dict:
         tail_keep = max(1, cap - head_keep)
         head_slice = flat[:head_keep]
         if head_keep:
-            safe_head = _balanced(head_slice)
+            safe_head = _prefix_safe(head_slice)
             cut = head_keep
             while cut > 0 and not safe_head[cut]:
                 cut -= 1
@@ -252,23 +252,49 @@ def _is_tool_output(item: dict) -> bool:
 
 
 def _balanced(items: list) -> list[bool]:
-    """`safe[i]` = `items[:i]` 里所有工具调用都已有结果（没有悬空调用）。
+    """`safe[i]` = 在 i 处下刀安全（`items[i:]` 里没有「找不到调用」的结果）。
 
-    只在这种位置下刀，两侧都不会出现「孤立的结果」——并行工具调用时
-    `call1, call2, out1, out2` 的中间就不安全。
+    ⚠️⚠️ 判据只能是「**孤立的结果**」，绝不能是「**悬空的调用**」。
+    历史里只要出现一次被打断的工具调用（`function_call` 没有对应的
+    `function_call_output`），按悬空判据算，该点之后**全部**不安全 →
+    `cut` 一路向后推到底 → `_pack_within` 返回 None → 整段静默不折叠 →
+    上游照样按原始条目数 400（2026-12-03 实测：1 个悬空就让折叠永久失效，
+    而且没有任何日志，排查极费劲）。
+
+    悬空调用上游是能接受的（模型视角只是「这次调用的结果还没回来」），
+    真正会被 400 的只有「结果排在调用前面 / 调用已被折掉」的孤立结果。
     """
-    safe = [False] * (len(items) + 1)
-    pending: set[str] = set()
-    safe[0] = True
+    safe = [True] * (len(items) + 1)
+    orphan: set[str] = set()      # items[i:] 里出现、但调用不在其中的结果
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index] if isinstance(items[index], dict) else {}
+        kind = str(item.get("type") or "")
+        call_id = str(item.get("call_id") or item.get("id") or "")
+        if _is_tool_output(item) and call_id:
+            orphan.add(call_id)
+        elif kind in _MODEL_TOOL_TYPES and call_id:
+            orphan.discard(call_id)
+        safe[index] = not orphan
+    return safe
+
+
+def _prefix_safe(items: list) -> list[bool]:
+    """`safe[i]` = `items[:i]` 自洽（里面每个工具结果都能在本段内找到调用）。
+
+    与 `_balanced` 是一对：那边管「保留后缀」，这边管「保留前缀」。
+    `_fold_message` 截断载荷时是保留前段、丢弃后段，用这个方向才对。
+    """
+    safe = [True] * (len(items) + 1)
+    orphan: set[str] = set()      # items[:i] 里出现、但调用还没出现的结果
     for index, item in enumerate(items):
         if isinstance(item, dict):
             kind = str(item.get("type") or "")
             call_id = str(item.get("call_id") or item.get("id") or "")
-            if kind in _MODEL_TOOL_TYPES and call_id:
-                pending.add(call_id)
-            elif _is_tool_output(item) and call_id:
-                pending.discard(call_id)
-        safe[index + 1] = not pending
+            if _is_tool_output(item) and call_id:
+                orphan.add(call_id)
+            elif kind in _MODEL_TOOL_TYPES and call_id:
+                orphan.discard(call_id)
+        safe[index + 1] = not orphan
     return safe
 
 
@@ -299,9 +325,23 @@ def _pack_within(items: list, budget: int) -> list | None:
         users += add_users
         models += add_models
         cut = index
-    while cut < len(rest) and not safe[cut]:
-        cut += 1
-    if cut <= 0 or cut >= len(rest):
+    if cut < len(rest) and not safe[cut]:
+        # 先向后找（保留更多尾部）；向后无解再向前找（少留一点，但能折）
+        ahead = cut
+        while ahead < len(rest) and not safe[ahead]:
+            ahead += 1
+        if ahead < len(rest):
+            cut = ahead
+        else:
+            back = cut
+            while back > 0 and not safe[back]:
+                back -= 1
+            cut = back
+    if cut <= 0:
+        # 最后兜底：整段折进一条（历史里有孤立结果，任何切点都不安全）。
+        # 首条原生指令仍留在 head 里，所以「要干什么」不会丢。
+        return head + [_fold_message(rest)]
+    if cut >= len(rest):
         return None
     return head + [_fold_message(rest[:cut])] + rest[cut:]
 
@@ -525,6 +565,11 @@ def pack(body: dict, budget: int | None = None) -> dict:
 
     packed_items = _fold(items, budget)
     if packed_items is None:
+        # 走到这里说明「超预算但找不到可切点」，不折就是必 400 —— 一定要留痕，
+        # 否则线上表现是「折叠静默失效」，日志里什么都看不到。
+        logger.warning(
+            "星驰历史折叠未生效：user %d / 模型条目 %d（预算 %d），找不到安全切点",
+            users, models, budget)
         return body
     out = dict(body)
     out["input"] = packed_items
@@ -549,23 +594,36 @@ def limit_from_error(text: str) -> int:
     return 0
 
 
+def _looks_like_turn_limit(text: str) -> bool:
+    """报错文本像不像「轮次上限」（读不到数字时的兜底判据）。
+
+    上游的报错偶尔会被中途截断（`UpstreamError.message` 只带前面几百字），
+    此时 `limit_from_error` 读不出数字；只认数字会导致「明明被拒了却不收紧」。
+    """
+    return bool(re.search(r"轮|turns?\b|session_turn|too many", str(text or ""), re.I))
+
+
 def tighten(text: str, body: dict) -> dict | None:
     """被「轮次上限」拒了之后，按上游报的数字再折一次。
 
     预算取「上游报的数」与「本次实际发送的模型条目数」里较小的那个的一半 ——
     上游只说了被拒时的计数，不等于上限，折半留余量（第三方插件同款口径）。
+
+    读不到数字但文本像轮次上限时（报错被截断），按当前条目数折半硬收。
     """
     if not _enabled() or not isinstance(body, dict):
-        return None
-    reported = limit_from_error(text)
-    if reported <= 0:
         return None
     items = body.get("input")
     if not isinstance(items, list) or not items:
         return None
     _users, models = counts(items)
-    base = min(reported, models or reported)
-    budget = max(4, base // 2)
+    reported = limit_from_error(text)
+    if reported > 0:
+        budget = max(4, min(reported, models or reported) // 2)
+    elif _looks_like_turn_limit(text):
+        budget = max(4, models // 2)
+    else:
+        return None
     packed = pack(body, budget=budget)
     if packed is body:
         return None
