@@ -156,6 +156,42 @@ def _degrade_effort(exc: client.UpstreamError, body: dict) -> dict | None:
     return out
 
 
+#: 上游「路由环回」错误的特征词。
+#: 2026-12-14 22:41 现场：
+#:   星驰上游拒绝请求（HTTP 400）：loop detected: request looped back
+#:   from upstream ext-channel#19(sub2.congmingai.com)
+#: `ext-channel#N(域名)` 是星驰自己的外接渠道编号，环回发生在它自己的
+#: 分销链路里 —— 请求从星驰发出，绕一圈又回到星驰自己，它检测到之后回 400。
+_LOOP_HINTS = ("loop detected", "looped back", "request_loop_detected")
+
+
+def _is_upstream_loop(exc: client.UpstreamError) -> bool:
+    """这条 400 是「上游路由环回」还是「请求本身有问题」？
+
+    ## 为什么必须区别对待（2026-12-14 用户反馈：一报错任务就停）
+
+    `_attempt` / `_stream_attempt` 对 400/422 的处理是**直接 break**，
+    理由是「4xx 是请求体有问题，换号解决不了」—— 这对绝大多数 400 成立。
+    但 `loop detected` 不成立：它跟请求内容无关，是星驰把请求路由到
+    `ext-channel#19` 之后绕回自己，下一次调度换个渠道就可能正常。
+
+    线上实测（22:41:29→22:42:24，36 秒内 6 次）：全是同一个 Codex 会话
+    在重发，中间**没有一次 200**，因为网关每次都直接 break 掉、没有换号
+    重试，Codex 只能自己硬撞。用户看到的就是「任务马上停下」。
+
+    判定看 `code` 或 detail/message 里的特征词。命中则走「换号重试」，
+    并且**不记失败**（记了会把 `last_err_at` / 哨兵上报无谓污染）。
+    """
+    if not exc:
+        return False
+    code = str(getattr(exc, "code", "") or "").lower()
+    text = ("%s %s" % (getattr(exc, "detail", "") or "",
+                       getattr(exc, "message", "") or "")).lower()
+    if "request_loop" in code:
+        return True
+    return any(hint in text for hint in _LOOP_HINTS)
+
+
 def _select_for_model(db, request, key, model: str, exclude: set[int],
                       sticky_key: str = ""):
     """按模型分组选号：把不支持该模型的 key 预先排除。
@@ -1079,6 +1115,18 @@ def _attempt(db, request, key, body: dict, realm: str, sticky_key: str = ""):
                 _dump_failed_body(body, exc, model)
                 logger.warning("XingChi 泛化 400（池内账号故障）acc=%s，换号重试",
                                account.id)
+            # 上游路由环回：跟请求内容、跟这个号都无关，是星驰自己把请求
+            # 路由到 ext-channel 之后绕回了自己。换号就能躲过。
+            # ⚠️ 必须放在 `_note_failure` 之前（与上面 pool_empty/edge_401
+            #    同一条理由）：先记账再重试，会把这个号写成「最后失败原因
+            #    = 路由环回」，虽然 kind=request 不扣分不冷却，但 `last_err_at`
+            #    和哨兵上报都被无谓污染。
+            if _is_upstream_loop(exc):
+                last_error = exc
+                exclude.add(account.id)
+                logger.warning("XingChi 上游路由环回，换号重试（已试 %s 个号）",
+                               len(exclude))
+                continue
             _note_failure(db, account, exc, model)
             last_error = exc
             exclude.add(account.id)
@@ -1282,6 +1330,13 @@ async def _forward_stream(body: dict, request, *, chat_relay: bool,
                 _dump_failed_body(body, exc, model)
                 logger.warning("XingChi 泛化 400（池内账号故障）acc=%s，换号重试",
                                account.id)
+            # 与非流式同口径：上游路由环回换号重试，且不记账（见 `_attempt` 注释）。
+            if _is_upstream_loop(exc):
+                last_error = exc
+                exclude.add(account.id)
+                logger.warning("XingChi 流式上游路由环回，换号重试（已试 %s 个号）",
+                               len(exclude))
+                continue
             await asyncio.to_thread(_note_failure, db, account, exc, model)
             last_error = exc
             exclude.add(account.id)
