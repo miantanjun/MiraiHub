@@ -508,6 +508,13 @@ def sync_quota(db, account) -> dict:
                         getattr(account, "id", "?"), exc)
     account.balance_total = remain
     account.balance_remain = remain
+    # 必须写 `balance_synced_at`：这是「余额这个数字是什么时候拿到的」的唯一
+    # 依据。星驰这里一直只写 `last_sync_at`（目录校验时间），于是
+    # `balance_synced_at` 恒为 NULL —— 2026-12-14 现场 9 个号全是 NULL，
+    # UI 无法区分「刚查过、确实没钱」和「从来没查过、数字是导入时的旧值」。
+    # 只在真的拿到数（非未知）时记时间：查失败不能伪装成「已同步」。
+    if remain is not None and int(remain) >= 0:
+        account.balance_synced_at = datetime.utcnow()
     try:
         db.commit()
     except Exception:  # noqa: BLE001
