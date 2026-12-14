@@ -400,3 +400,162 @@ def export_record(acc: Account) -> dict:
         "round_used": int(info.get("round_used") or 0),
         "status": acc.status,
     }
+
+
+# --- 网关选号适配层（融合 WD 网关时补）-------------------------------------
+# WD 的 gateway.py 走「按模型分组选号」：星驰的 key 是**分组**绑定的，
+# GPT 组的 key 访问 Claude 模型回 404 model_not_found，反之亦然。
+# 所以选号必须先按模型筛出对组的 key，不能整池轮转。
+# 主线的 accounts.py 原本是通用并发槽实现，缺这几个入口，这里补齐。
+# 全部只读 account.auth_json，不改库结构，不做网络请求。
+
+
+def credentials_of(account) -> dict:
+    """账号凭证体（星驰一个号 = email + refresh_token + sk-key）。"""
+    try:
+        data = json.loads(getattr(account, "auth_json", "") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - 坏 JSON 当空凭证，不抛
+        return {}
+
+
+def models_of(account) -> frozenset:
+    """这把 key 支持的模型集合；空集 = 未知（旧导入记录），不排除任何模型。"""
+    raw = credentials_of(account).get("models") or []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, TypeError):
+            raw = [raw] if raw else []
+    if not isinstance(raw, list):
+        raw = []
+    return frozenset(str(x).strip() for x in raw if str(x).strip())
+
+
+def supports_model(account, model: str) -> bool:
+    models = models_of(account)
+    return not models or str(model or "") in models
+
+
+def accounts_for(db, realm: str = "") -> list:
+    """本平台全部账号（不筛状态，供选号/统计自行过滤）。"""
+    return (db.query(Account)
+            .filter(Account.platform == PLATFORM)
+            .order_by(Account.id.asc()).all())
+
+
+def selectable_ids(db, model: str) -> set:
+    """支持该模型的 active 号 id 集合（供 select_account 构造 exclude_ids）。"""
+    return {int(r.id) for r in accounts_for(db)
+            if getattr(r, "status", "") == "active" and supports_model(r, model)}
+
+
+def token_of(data: dict) -> str:
+    """从凭证体取 API Key（网关转发用）。"""
+    return str(data.get("key") or data.get("api_key") or data.get("sk") or "").strip()
+
+
+#: -1 = 余额未知（纯 key 导入的号查不到站点余额），不要当成 0。
+#: 面板按它显示「未知」而不是「额度耗尽」（2026-12-07 修：-1 曾被概览当成 0）。
+UNKNOWN_BALANCE = -1
+
+
+def sync_quota(db, account) -> dict:
+    """拉模型目录验证 key 有效性，并顺带同步真实余额。
+
+    星驰**有**余额接口（站点 `/api/v1/auth/me` 的 `data.balance`），只对
+    「有站点账号」（refresh_token / access_token）的号可用；纯 key 导入的号
+    按 `UNKNOWN_BALANCE` 存。
+
+    ## 为什么要回写 models
+
+    星驰按 key 分组，组间模型不重叠。`models_of` 靠 `auth_json.models` 把
+    Claude key / GPT key 分开，网关选号才能不把 GPT 请求打到 Claude key 上。
+    """
+    from admin.platform.xingchi.core import client
+
+    data = credentials_of(account)
+    key = token_of(data)
+    if not key:
+        return {"ok": False, "error": "账号没有 API Key"}
+    try:
+        catalog = client.fetch_catalog(key, account_id=account.id)
+    except client.UpstreamError as exc:
+        return {"ok": False, "error": exc.message, "kind": exc.kind}
+
+    account.last_sync_at = datetime.utcnow()
+    account.balance_total = UNKNOWN_BALANCE
+    account.balance_remain = UNKNOWN_BALANCE
+    data = credentials_of(account)
+    slugs = sorted({str(m.get("slug") or m.get("id") or "").strip()
+                    for m in catalog if isinstance(m, dict)} - {""})
+    if slugs:
+        data["models"] = slugs
+        account.auth_json = json.dumps(data, ensure_ascii=False)
+
+    # ---- 余额（只读，不轮换 refresh_token，避免把在跑的请求踢成 401）----
+    remain = UNKNOWN_BALANCE
+    if data.get("access_token") or data.get("refresh_token"):
+        try:
+            from admin.platform.xingchi.services import site as _site
+
+            info = _site.refresh_balance_only(account) or {}
+            raw = info.get("balance")
+            if raw is not None:
+                remain = int(round(float(raw)))
+        except Exception as exc:  # noqa: BLE001 - 余额查不到不影响 key 有效性判定
+            logger.info("xingchi#%s 余额同步失败：%s",
+                        getattr(account, "id", "?"), exc)
+    account.balance_total = remain
+    account.balance_remain = remain
+    try:
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "models": len(catalog),
+            "remain": remain, "total": remain,
+            "summary": "密钥有效，目录 %d 个模型，余额 %s"
+                       % (len(catalog), "未知" if remain < 0 else remain)}
+
+
+def session_of(data: dict):
+    """星驰没有网页会话；保留签名以兼容 checkin 等调用方。"""
+    return None
+
+
+def import_record(db, record: dict) -> tuple:
+    """导入一条凭证（幂等）。
+
+    星驰的 key 是**分组**绑定的：不记下这把 key 属于哪组模型，号池就会
+    把 GPT 请求打到 Claude key 上（上游回 404 model_not_found）。
+    所以没有显式 models 时先拉一次目录，把归属记进 `auth_json.models`；
+    探测失败不挡导入，`sync_quota` 之后会补刷。
+    """
+    from admin.platform.xingchi.core import client
+
+    rec = dict(record or {})
+    key = token_of(rec)
+    if key and not rec.get("models"):
+        try:
+            rec["models"] = sorted(
+                m["slug"] for m in client.fetch_catalog(key)
+                if isinstance(m, dict) and m.get("slug"))
+        except Exception:  # noqa: BLE001 - 探测失败不挡导入
+            pass
+
+    # 主线的 upsert 按 email 幂等；只有 key 的记录用 key 派生一个稳定 uid，
+    # 再次导入同一把 key 会更新而不是新建一个号。
+    if not str(rec.get("email") or "").strip():
+        if not key:
+            raise ValueError("导入需要 email 或 key")
+        rec["email"] = "key-%d" % (abs(hash(key)) % 10 ** 10)
+    rec.setdefault("name", rec.get("email"))
+
+    acc, created = upsert(db, rec)
+    try:
+        from admin.platform import shared as _shared
+
+        _shared.schedule_import_refresh(PLATFORM, [acc.id])
+    except Exception:  # noqa: BLE001 - 补刷排队失败不影响导入结果
+        pass
+    return acc, created
