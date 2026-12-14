@@ -32,6 +32,8 @@ import random
 import shutil
 import socket
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.request
 
@@ -57,6 +59,28 @@ def _which(*names: str) -> str:
         if hit:
             return hit
     return ""
+
+
+_HOSTS: dict[int, "BrowserHost"] = {}
+_HOST_LOCK = threading.Lock()
+#: 登录 / 建号共用同一个 CDP 端点，同一时刻只让一个任务开标签页操作，
+#: 否则两个任务会互相点到对方的页面上（Turnstile 只会更难过）。
+_ACTION_LOCK = threading.Lock()
+
+
+def shared_host() -> "BrowserHost":
+    """按 CDP 端口复用同一个 BrowserHost（进程内单例）。
+
+    `BrowserHost()` 每次新建对象本身不贵，但 `ensure()` 会去拉起浏览器；
+    各处各建一个对象就容易出现「两个端口 / 两个 profile」的错乱。
+    """
+    port = int(os.environ.get("XINGCHI_CDP_PORT") or 9333)
+    with _HOST_LOCK:
+        host = _HOSTS.get(port)
+        if host is None:
+            host = BrowserHost(port=port)
+            _HOSTS[port] = host
+        return host
 
 
 def find_browser() -> str:
@@ -113,13 +137,31 @@ def _wait(predicate, timeout: float, step: float = 0.5) -> bool:
     return False
 
 
+def _default_profile_dir() -> str:
+    """浏览器的 profile 目录（必须是**稳定**路径）。
+
+    ⚠️ 不能用 `tempfile.gettempdir()`：WorkBuddy 把 TEMP 重定向到
+    `<AppData>\\Roaming\\WorkDaddy\\client-tmp\\...`，那个目录会被客户端定期清理。
+    Edge 的 `--user-data-dir` 放在里面会出现「浏览器启动成功、填完表单进程就
+    消失」——2026-12-14 实测就是这样，换成 LOCALAPPDATA 下的固定目录立刻正常。
+    """
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "MiraiHub", "xingchi-chromium-profile")
+
+
 class BrowserHost:
     """托管一个常驻的 Chromium（+ Linux 下的 Xvfb），对外暴露 CDP 端点。"""
 
-    def __init__(self, *, port: int | None = None, profile_dir: str | None = None):
+    def __init__(self, *, port: int | None = None, profile_dir: str | None = None,
+                 private: bool = False):
         self.port = int(port or os.environ.get("XINGCHI_CDP_PORT") or 9333)
-        self.profile_dir = profile_dir or os.environ.get("XINGCHI_PROFILE_DIR") or "/tmp/xingchi-chromium-profile"
+        # ⚠️ 不能用写死的 `/tmp/...`：Windows 上那不是有效路径（会被解析成
+        #   当前盘符根目录），Chrome 可能静默起不来。也不能用系统临时目录
+        #   （见 `_default_profile_dir` 的说明）。
+        default_profile = _default_profile_dir()
+        self.profile_dir = profile_dir or os.environ.get("XINGCHI_PROFILE_DIR") or default_profile
         self.binary = find_browser()
+        self.private = bool(private)
         self._proc: subprocess.Popen | None = None
         self._xvfb: subprocess.Popen | None = None
         self._display: str | None = None
@@ -198,17 +240,24 @@ class BrowserHost:
             "--no-first-run",
             "--no-default-browser-check",
             "--window-size=1366,900",
-            "about:blank",
         ]
         if platform.system() == "Linux":
             # 容器里没 CAP_SYS_ADMIN，沙箱起不来；/dev/shm 通常只有 64MB
             args += ["--no-sandbox", "--disable-dev-shm-usage"]
+        if self.private:
+            # 独立 profile 已经是隔离会话；再加一层浏览器隐私窗口，
+            # 避免用户默认 profile 的登录态串进抓取页。
+            args.append("--inprivate" if "msedge" in self.binary.lower() else "--incognito")
+        args.append("about:blank")
         env = dict(os.environ)
         if self._display:
             env["DISPLAY"] = self._display
         # 输出落到文件：起不来时（profile 锁、缺库、DISPLAY 错）才有据可查，
         # 丢 DEVNULL 的话只能看到「CDP 未就绪」这一句。
-        log_path = os.environ.get("XINGCHI_CHROMIUM_LOG") or "/tmp/xingchi-chromium.log"
+        # 日志跟着 profile 一起放稳定目录，别落在会被清掉的 TEMP 里 —— 否则
+        # 「浏览器起不来」时连崩溃原因都留不下。
+        log_path = os.environ.get("XINGCHI_CHROMIUM_LOG") or os.path.join(
+            os.path.dirname(self.profile_dir.rstrip("/\\")), "xingchi-chromium.log")
         try:
             log = open(log_path, "ab", buffering=0)
         except OSError:
@@ -234,6 +283,32 @@ _TOKEN_JS = (
     " return el ? el.value : null; })()"
 )
 
+#: Turnstile 容器的选择器。注册页与登录页是两个不同组件，`data-testid` 不一定相同，
+#: 所以按「具体 → 通用」依次试，取第一个真的有尺寸的。
+_TURNSTILE_SELECTORS = (
+    '[data-testid="registration-turnstile"]',
+    '[data-testid="login-turnstile"]',
+    '[data-testid$="turnstile"]',
+    ".cf-turnstile",
+    "#cf-turnstile",
+    'iframe[src*="challenges.cloudflare.com"]',
+)
+
+#: 任意一个选择器命中即视为「页面已渲染出人机验证」
+_TURNSTILE_PRESENT_JS = (
+    "(() => (%s).some(s => { const el = document.querySelector(s);"
+    " if (!el) return false; const r = el.getBoundingClientRect();"
+    " return r.width > 0 && r.height > 0; }))()"
+) % json.dumps(list(_TURNSTILE_SELECTORS))
+
+
+def _turnstile_box(page) -> dict | None:
+    for selector in _TURNSTILE_SELECTORS:
+        box = page.box_of(selector)
+        if box and float(box.get("width") or 0) > 0 and float(box.get("height") or 0) > 0:
+            return box
+    return None
+
 
 def _pass_turnstile(page, *, clicks: int = TURNSTILE_CLICKS) -> str:
     """点人机验证直到拿到 token。
@@ -241,7 +316,7 @@ def _pass_turnstile(page, *, clicks: int = TURNSTILE_CLICKS) -> str:
     必须用 `Input.dispatchMouseEvent` 发真实鼠标事件 —— `element.click()` 造出来的是
     合成事件，Turnstile 的行为分析一眼就能看出来，会一直不给 token。
     """
-    box = page.box_of('[data-testid="registration-turnstile"]')
+    box = _turnstile_box(page)
     if not box:
         raise RuntimeError("页面上没有 Turnstile 容器（站点改版？）")
     got = page.evaluate(_TOKEN_JS)
@@ -264,8 +339,15 @@ def _pass_turnstile(page, *, clicks: int = TURNSTILE_CLICKS) -> str:
     raise RuntimeError(f"Turnstile {clicks} 次点击都没拿到 token")
 
 
-def _random_email(digits: int = 10, suffix: str = "@qq.com") -> str:
-    return "".join(random.choice("0123456789") for _ in range(digits)) + suffix
+#: 站点接受任意 7~10 位数字 + @qq.com（不校验号段归属）
+EMAIL_DIGITS_MIN = 7
+EMAIL_DIGITS_MAX = 10
+
+
+def _random_email(digits: int = 0, suffix: str = "@qq.com") -> str:
+    """生成注册邮箱。`digits<=0` 时在 7~10 位之间随机取。"""
+    n = digits if digits and digits > 0 else random.randint(EMAIL_DIGITS_MIN, EMAIL_DIGITS_MAX)
+    return "".join(random.choice("0123456789") for _ in range(n)) + suffix
 
 
 def _random_password() -> str:
@@ -275,10 +357,7 @@ def _random_password() -> str:
 
 def _wait_turnstile(page, timeout_s: float = 20.0) -> bool:
     """等 Turnstile 容器出现。容器不在 = 页面没真正加载（被 CF 拦 / 白屏 / 超时）。"""
-    return page.wait_for(
-        "document.querySelector('[data-testid=\"registration-turnstile\"]')",
-        timeout=timeout_s,
-    )
+    return page.wait_for(_TURNSTILE_PRESENT_JS, timeout=timeout_s)
 
 
 def _fill_form_js(email: str, password: str) -> str:
@@ -373,3 +452,189 @@ def register_one(page, *, email: str | None = None, password: str | None = None,
         "user_id": user.get("id"),
         "balance": user.get("balance"),
     }
+
+
+# ---------------------------------------------------------------------------
+# 重新登录（站点会话失效后的恢复路径）
+#
+# 为什么要走浏览器：`POST /api/v1/auth/login` 带 Turnstile 校验，直接 POST 会
+# 被回 `400 TURNSTILE_VERIFICATION_FAILED`（2026-12-14 实测）。所以只能让真实
+# 浏览器过一遍人机验证、提交表单，再从 localStorage 把换回来的 token 读走。
+# ---------------------------------------------------------------------------
+#: 登录页表单已渲染（登录页用的是**不可见** Turnstile，没有可点的容器）
+_LOGIN_READY_JS = (
+    "(() => !!document.querySelector('input[type=\"email\"], input[type=\"password\"]'))()"
+)
+
+_LOGIN_FILL_JS = (    "(() => {"
+    " const set = (el, v) => {"
+    "  const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');"
+    "  d.set.call(el, v);"
+    "  el.dispatchEvent(new Event('input', { bubbles: true }));"
+    "  el.dispatchEvent(new Event('change', { bubbles: true }));"
+    " };"
+    " const inputs = Array.from(document.querySelectorAll('input'))"
+    "  .filter(el => { const t = (el.type || '').toLowerCase();"
+    "    return (t === 'text' || t === 'email' || t === 'password' || t === '')"
+    "      && el.offsetParent !== null; });"
+    " if (inputs.length < 2) return 'too-few-inputs:' + inputs.length;"
+    " const pwd = inputs.findIndex(el => (el.type || '').toLowerCase() === 'password');"
+    " if (pwd <= 0) return 'no-password-field';"
+    " set(inputs[0], %s);"
+    " inputs.slice(1, pwd + 1).forEach(el => set(el, %s));"
+    " return 'ok';"
+    "})()"
+)
+
+_LOGIN_SUBMIT_JS = (
+    "(() => {"
+    " const norm = b => (b.textContent || '').replace(/\\s+/g, '');"
+    " const btns = Array.from(document.querySelectorAll('button'))"
+    "  .filter(b => b.offsetParent !== null);"
+    # ⚠️ 登录页除了「登录」还有一个「使用 Linux.do 登录」。用 /登录/ 直接 find
+    #    会撞上 SSO 那个按钮（DOM 里排在前面），点下去会跳到 linux.do 的
+    #     Discourse 登录页 —— 2026-12-14 实测踩过。所以先要**完全等于**「登录」。
+    " const exact = btns.find(b => /^(登录|登入|登陆|Login|Signin|Sign in)$/i.test(norm(b)));"
+    " if (exact) { if (exact.disabled) return 'disabled'; exact.click(); return 'exact'; }"
+    " const loose = btns.find(b => /登录|登入|Sign in|Log in/i.test(norm(b))"
+    "  && !/Linux|Google|GitHub|使用|微信|QQ|第三方|OAuth|SSO/i.test(norm(b)));"
+    " if (loose) { if (loose.disabled) return 'disabled'; loose.click(); return 'loose'; }"
+    " return 'missing';"
+    "})()"
+)
+
+#: 登录失败时站点把原因画在页面上；读一小段正文用于报错
+_LOGIN_ERROR_JS = (
+    "(() => { const el = document.querySelector("
+    "'.el-message, .el-alert__title, .error, .error-message, [role=\"alert\"]');"
+    " return el ? (el.textContent || '').trim().slice(0, 120) : ''; })()"
+)
+
+
+def login_one(page, *, email: str, password: str,
+              timeout_s: float = REGISTER_TIMEOUT_S) -> dict:
+    """在给定的 CDP 标签页上用邮箱 + 密码重新登录，返回新的一套 token。
+
+    与 `register_one` 的差别只有三处：打开的是 `/login`、只填两个输入框、
+    提交按钮文案不同。Turnstile / 读 localStorage 的逻辑完全复用。
+    """
+    email = str(email or "").strip()
+    if not email or not password:
+        raise RuntimeError("缺少邮箱或密码，无法重新登录")
+
+    # 同一个 profile 里连着登好几个号：先把上一个号留在 localStorage 的
+    # auth_token 清掉。不清的话站点一看到 token 就把 /login 跳去后台，
+    # 页面上根本没有表单，只会报「没渲染出 Turnstile」。
+    try:
+        page.navigate("https://xingchiapi.com/")
+        time.sleep(0.4)
+        page.evaluate("(() => { try { localStorage.clear(); sessionStorage.clear(); }"
+                      " catch (e) {} return true; })()")
+    except Exception as exc:  # noqa: BLE001 - 清不掉也继续，最坏是多失败一轮
+        logger.info("星驰重登：清 localStorage 失败（%s），继续尝试", exc)
+
+    loaded = False
+    for attempt in range(3):
+        page.navigate("https://xingchiapi.com/login")
+        # 登录页是**不可见** Turnstile（只有一个隐藏的 cf-turnstile-response
+        # 输入框，没有可点的容器），所以不能等容器 —— 等表单出来就算加载完。
+        if page.wait_for(_LOGIN_READY_JS, timeout=15.0 if attempt == 0 else 10.0):
+            loaded = True
+            break
+        time.sleep(0.8)
+        logger.info("星驰重登：第 %d 次打开登录页没看到表单，重试", attempt + 1)
+    if not loaded:
+        raise RuntimeError("登录页没有渲染出表单（当前标题：%s）"
+                           % (page.title() or "未知"))
+
+    # 有可点的 Turnstile 容器就先点掉；不可见模式（本站现状）直接交给提交时自动解。
+    if _turnstile_box(page):
+        try:
+            _pass_turnstile(page)
+        except Exception as exc:  # noqa: BLE001 - 不可见模式下这里必然拿不到
+            logger.info("星驰重登：可见 Turnstile 未拿到 token（%s），按不可见模式继续",
+                        exc)
+
+    filled = page.evaluate(_LOGIN_FILL_JS % (json.dumps(email), json.dumps(password)))
+    if filled != "ok":
+        raise RuntimeError("填登录表单失败：%s" % filled)
+    # 登录按钮在不可见 Turnstile 解完之前是 disabled 的（实测填完表单约 8 秒
+    # 才 enabled）。直接点会「静默无效」，所以必须等到它真的可点。
+    submitted = ""
+    submit_deadline = time.time() + 35
+    while time.time() < submit_deadline:
+        state = str(page.evaluate(_LOGIN_SUBMIT_JS) or "")
+        if state in ("exact", "loose"):
+            submitted = state
+            break
+        if state == "missing" and time.time() > submit_deadline - 28:
+            raise RuntimeError("登录页上找不到「登录」按钮")
+        time.sleep(0.5)
+    if not submitted:
+        raise RuntimeError("「登录」按钮一直是禁用状态（Turnstile 没有解开）")
+
+    deadline = time.time() + 30
+    ls: dict = {}
+    reloaded = False
+    while time.time() < deadline:
+        try:
+            got = page.evaluate(_READ_STORAGE_JS)
+        except Exception:  # noqa: BLE001 - 提交瞬间跨页导航会让 evaluate 断一次
+            got = None
+        ls = got if isinstance(got, dict) else {}
+        if ls.get("auth_token"):
+            break
+        # 有些情况表单会重载一次（Turnstile 校验后），重填再提一次。
+        if not reloaded and time.time() > deadline - 22:
+            try:
+                if page.evaluate(_LOGIN_READY_JS) and page.evaluate(
+                        _LOGIN_FILL_JS % (json.dumps(email), json.dumps(password))) == "ok":
+                    page.evaluate(_LOGIN_SUBMIT_JS)
+                    reloaded = True
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(0.4)
+
+    if not ls.get("auth_token"):
+        reason = ""
+        try:
+            reason = str(page.evaluate(_LOGIN_ERROR_JS) or "").strip()
+            if not reason:
+                reason = str(page.evaluate("document.body.innerText.slice(0, 200)") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError("重新登录没拿到 token：%s" % (reason or "页面无响应")[:160])
+
+    user: dict = {}
+    try:
+        user = json.loads(ls.get("auth_user") or "{}")
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "email": email,
+        "auth_token": ls.get("auth_token"),
+        "refresh_token": ls.get("refresh_token"),
+        "user_id": user.get("id"),
+        "balance": user.get("balance"),
+    }
+
+
+def relogin(email: str, password: str) -> dict:
+    """起浏览器 → 登录 → 关页面。同步阻塞，调用方自己保证串行/超时。"""
+    from admin.platform.xingchi.core.cdp import CDPPage
+
+    if not _ACTION_LOCK.acquire(timeout=180):
+        raise RuntimeError("浏览器正被其它任务占用（建号 / 重登），稍后再试")
+    host = shared_host()
+    page = None
+    try:
+        host.ensure()
+        page = CDPPage(host.port)
+        return login_one(page, email=email, password=password)
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _ACTION_LOCK.release()

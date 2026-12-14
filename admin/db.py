@@ -1,5 +1,6 @@
 """SQLAlchemy 引擎 / 会话 / Base，并负责建库建表。"""
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -24,6 +25,30 @@ def _safe_ident(name: str) -> str:
 def _quote_db_name(name: str) -> str:
     """库名（来自配置）去除反引号转义后安全引用。"""
     return name.replace("`", "").replace("\\", "").strip()
+
+def _ensure_sqlite_parent_dir(url_str: str) -> None:
+    """SQLite 只建文件、不建目录：父目录不存在时连接会直接报 unable to open
+    database file，启动期重试后整体 503。开场前把父目录补上，成本一次 isdir。"""
+    try:
+        from sqlalchemy.engine import make_url
+
+        database = make_url(url_str).database
+    except Exception:  # noqa: BLE001 - 解析不出来交给引擎自己报
+        return
+    if not database or database == ":memory:" or database.startswith("file:"):
+        return
+    parent = os.path.dirname(os.path.abspath(database))
+    if not parent or os.path.isdir(parent):
+        return
+    try:
+        os.makedirs(parent, exist_ok=True)
+        logger.warning("数据库目录不存在，已自动创建：%s", parent)
+    except OSError:
+        logger.exception("数据库目录创建失败：%s", parent)
+
+
+if settings.DATABASE_URL.startswith("sqlite"):
+    _ensure_sqlite_parent_dir(settings.DATABASE_URL)
 
 engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
                         pool_timeout=30, pool_size=20, max_overflow=40, future=True)
