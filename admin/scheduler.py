@@ -50,6 +50,19 @@ def _short_error(e) -> str:
     return msg[:160]
 
 
+def _next_task_run_at(schedule, now: datetime, result: dict | None = None, *,
+                      completed_at: datetime | None = None) -> datetime:
+    """Honor a task's bounded retry delay from completion, not its start."""
+    raw = result.get("retry_after_seconds") if isinstance(result, dict) else None
+    if raw is not None:
+        try:
+            seconds = max(1, min(3600, int(raw)))
+            return (completed_at or now) + timedelta(seconds=seconds)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return next_run_at(schedule, now)
+
+
 #: 结果里可能出现的「逐项明细」字段名。
 #:
 #: ⚠️ 各平台/各任务用的名字**不统一**：WorkBuddy 用 `detail`，Loomy 原来用
@@ -1639,7 +1652,7 @@ def _run_one_body(s: Schedule, db, now: datetime):
         result = run_task(s.task, db, s)
         s.last_result = _dump_result(result)
         s.last_run_at = now
-        s.next_run_at = now + timedelta(minutes=1) if result.get("retry_pending") else _next_keepalive_at(now)
+        s.next_run_at = now + timedelta(minutes=1) if result.get("retry_pending") else _next_keepalive_at(now, skip_today=True)
         db.commit()
         return
     result = {}
@@ -1659,7 +1672,8 @@ def _run_one_body(s: Schedule, db, now: datetime):
             {"ok": False, "error": _short_error(e)}, ensure_ascii=False)[:2000]
     s.last_run_at = now
     s.next_run_at = (now + timedelta(minutes=1) if s.task == "keepalive_tokens"
-                     and result.get("retry_pending") else next_run_at(s, now))
+                     and result.get("retry_pending") else _next_task_run_at(
+                         s, now, result, completed_at=datetime.utcnow()))
     db.commit()
 
 
@@ -2044,7 +2058,7 @@ def _tz_offset() -> timedelta:
     return datetime.now() - datetime.utcnow()
 
 
-def _next_keepalive_at(now: datetime) -> datetime:
+def _next_keepalive_at(now: datetime, *, skip_today: bool = False) -> datetime:
     """返回下一个保活时刻（**UTC naive**，与 Schedule.next_run_at 同口径）。
 
     `now` 传入的是 UTC naive（调度循环统一用 utcnow）。
@@ -2057,6 +2071,13 @@ def _next_keepalive_at(now: datetime) -> datetime:
     「今晚 22:14:37」和「明晚 21:36:02」看起来才像人手动点的保活。
 
     偏移用 `ADMIN_KEEPALIVE_JITTER_MINUTES` 调整，设 0 回到整点。
+
+    ## skip_today（任务刚跑完时）
+
+    抖动是双向的：22:00:04 跑完一次后，正的抖动会把「今天 22:19:47」
+    算成「下一个时刻」，于是同一晚再跑一轮全池换票 —— 实际执行间隔
+    变成 19 分钟而不是 24 小时。任务刚跑完时必须从明天算起，
+    所以调用方用 `skip_today=True`。
     """
     import os
     import random
@@ -2075,8 +2096,10 @@ def _next_keepalive_at(now: datetime) -> datetime:
         return moment + timedelta(minutes=random.uniform(-spread, spread),
                                   seconds=random.uniform(-59, 59))
 
+    # 刚跑完：候选日整体后移一天，否则正抖动会把下一轮排回同一晚。
+    base_local = now_local + timedelta(days=1) if skip_today else now_local
     for h in hours:
-        cand_local = now_local.replace(hour=h, minute=0, second=0, microsecond=0)
+        cand_local = base_local.replace(hour=h, minute=0, second=0, microsecond=0)
         shifted = _shift(cand_local)
         # 抖动后可能落在「已经过去」—— 那就退回整点，避免任务被判当场到期
         if shifted > now_local:
@@ -2253,6 +2276,9 @@ _TASK_SCHEDULE_META = {
     # 15 分钟一轮才追得上实际消耗；它只用 access_token 读 /auth/me，
     # 不轮换 refresh_token，所以频率高也不会把推理请求踢成 401。
     "xingchi_refresh_balance": ("刷新额度", 15),
+    # 星驰边封边蹬（自动探活清死号 + 补号）：默认 config.enabled=false，
+    # 未开启时 runner 直接跳过不探活；开启后按 30 分钟一轮维持可用数。
+    "xingchi_autofill": ("边封边蹬（自动补号，维持可用数）", 30),
     # 移动云 MobileClaw：三档活动都是「每天可领一次」，所以全程 1440。
     # `mobileclaw_checkin` / `mobileclaw_keepalive` 走后缀默认规则
     # （每日签到 1440 / 会话保活 360）；活动领取语义与 `_activity`
@@ -2260,7 +2286,45 @@ _TASK_SCHEDULE_META = {
     "mobileclaw_claim_activities": ("领取活动奖励（注册礼/每月礼/每日礼）", 1440),
     # 探针只用于健康度曲线，不需要进定时任务页污染列表
     # （它仍在 task_runners 里，可手动触发）。
+    # 星驰：签到 + 转盘 + 盲盒合成一条任务。30 分钟一轮是**刻意**的 ——
+    # 签到本身只在每日 09:00 窗口（每号 ±10 分钟）里做，其余轮次只是
+    # 读状态、有机会就把站点已经发下来的转盘/盲盒次数用掉。
+    # 周期必须是 30 分钟：窗口宽 50 分钟，间隔 30 分钟保证每小时两跳里
+    # 至少有一跳落在某个账号的 [`到点`, 09:40] 区间内，不会漏签。
+    "xingchi_rewards": ("星驰签到/转盘/宝箱", 30),
 }
+
+#: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。
+#:
+#: 只有「新任务把旧任务的动作全做了、而且做得更对」时才登记到这里。
+#: 现在的唯一一条是星驰：`xingchi_rewards`（30 分钟）把签到的窗口/补签
+#: 逻辑也包了，旧 `xingchi_checkin`（1440 分钟）再跑一遍只是重复打上游。
+_SUPERSEDED_TASKS = (("xingchi_checkin", "xingchi_rewards"),)
+
+
+def _retire_superseded_schedules(db) -> list[int]:
+    """把被新任务取代的旧任务**停用**（保留行，仍可手动触发）。
+
+    为什么不直接删行：旧任务是兼容入口 —— 「立即运行」和排查历史仍然要用它；
+    删了会让用户以为功能没了。停用只影响自动排期。
+    """
+    retired: list[int] = []
+    for old_task, new_task in _SUPERSEDED_TASKS:
+        replacement = (db.query(Schedule)
+                       .filter(Schedule.task == new_task, Schedule.enabled == 1)
+                       .first())
+        if replacement is None:
+            continue
+        rows = (db.query(Schedule)
+                .filter(Schedule.task == old_task, Schedule.enabled == 1).all())
+        for row in rows:
+            row.enabled = 0
+            retired.append(row.id)
+    if retired:
+        db.commit()
+        _logger.info("已停用被取代的定时任务 id=%s（新任务 %s 接管）",
+                     retired, [pair[1] for pair in _SUPERSEDED_TASKS])
+    return retired
 
 
 def _schedule_meta(task: str, label: str) -> tuple[str, int]:
@@ -2416,6 +2480,12 @@ def ensure_platform_schedules(db):
     if created:
         db.commit()
         _logger.info("已补种平台定时任务：%s", ", ".join(created))
+    # 补种之后再看有没有「被新任务取代」的旧任务：`created` 为空也要跑 ——
+    # 老库里两条任务都已经存在，只补种是永远治不好「双跑」的。
+    try:
+        _retire_superseded_schedules(db)
+    except Exception:  # noqa: BLE001 - 停用旧任务失败不能挡住补种
+        _logger.exception("停用被取代的定时任务失败")
     return created
 
 

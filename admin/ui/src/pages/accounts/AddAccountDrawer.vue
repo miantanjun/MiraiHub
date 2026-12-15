@@ -11,7 +11,7 @@
  * 关闭或卸载时停掉倒计时与授权轮询。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { NCheckbox, NInput, NSelect } from 'naive-ui'
+import { NCheckbox, NInput, NModal, NSelect } from 'naive-ui'
 import { Btn, ErrorBlock, FormDrawer, FormField } from '@/components'
 import { useToast } from '@/composables'
 import { copyText } from '@/composables/useCopy'
@@ -50,9 +50,12 @@ import {
   storageOf,
   submitAuthFallback,
   sendPhoneCode,
+  selectPhoneAccount,
   validatePhoneForm,
   verifyPhoneCode,
   type BrowserAuthView,
+  type ImportParseResult,
+  type ImportPreviewRow,
   type PhoneForm,
   type PlatformAddSpec,
   type PlatformScanPayload,
@@ -66,6 +69,16 @@ const props = defineProps<{
   kind: AddDrawerKind
   spec: PlatformAddSpec | null
   platformName: string
+  /**
+   * 部署级能力：本机扫描是否可用（`/api/platforms` 的 `capabilities.local_scan`）。
+   *
+   * 由页面传进来而不是在抽屉里读 store：抽屉要能被单独挂载（单测 / 预览），
+   * 依赖 Pinia store 会让「没有 app.use(pinia)」的宿主直接抛错。
+   * `undefined`（老后端 / 老调用方）= 按可用处理。
+   */
+  localScanAllowed?: boolean
+  /** 不可用时展示给用户的原因（后端 `capabilities.local_scan.reason`）。 */
+  localScanReason?: string
 }>()
 
 const emit = defineEmits<{
@@ -76,6 +89,16 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const toast = useToast()
+
+/**
+ * 部署级能力：`APP_ENV=prod` 时后端把 `scan-local` / `import-local` / `inject`
+ * 一律 404（admin/env_guard.py）。这里在**发请求之前**就拦住并说明原因，
+ * 不要让用户看到「扫描本机失败：Not Found」。
+ */
+const localScanBlocked = computed(() => props.localScanAllowed === false)
+const localScanReason = computed(
+  () => props.localScanReason || t('add.method.scanBlocked'),
+)
 
 const countryOptions = computed(() => countryCodes(t))
 const authSteps = computed(() => [
@@ -125,17 +148,113 @@ async function submitManual(): Promise<void> {
 }
 
 /* ---------------- 导入 ---------------- */
+/**
+ * 两种入口**必须分开**（用户 2026-12-02 报障）：
+ *   · 导入账号 = 从本机**选 .info 文件**（WorkBuddy 客户端 data 目录里就是这种东西，
+ *     一个文件一个号），选完预览、勾选、入库；
+ *   · 手动添加 = 把凭证 JSON **粘贴**进文本框。
+ * 之前两者都是「一个文本框 + 粘贴」，用户看到的是「这俩不是一个功能吗」。
+ *
+ * 粘贴仍然保留，但收进「或粘贴文本」折叠区 —— 有些平台导出的是 JSONL 文本，
+ * 没有可选的单文件；主路径是文件。
+ */
 const importText = ref('')
 const importVerify = ref(true)
 const importBusy = ref(false)
 const importSelected = ref<number[]>([])
-const importPreview = computed(() => parseImportText(importText.value, t))
-const importRows = computed(() => importPreview.value.rows)
+/** 已选中的文件（读成文本后统一走预览；`.info` 每份就是一个凭证）。 */
+const importFiles = ref<Array<{ name: string; size: number; text: string }>>([])
+const importFileInput = ref<HTMLInputElement | null>(null)
+const importPasting = ref(false)
+const importReading = ref(false)
 const importMode = computed(() => importModeOf(props.spec))
+
+/** 文件优先；没有文件才解析粘贴文本。 */
+const importPreview = computed<ImportParseResult>(() => {
+  if (!importFiles.value.length) return parseImportText(importText.value, t)
+  const rows: ImportPreviewRow[] = []
+  let index = 0
+  for (const file of importFiles.value) {
+    const parsed = parseImportText(file.text, t)
+    if (!parsed.rows.length) {
+      index += 1
+      rows.push({
+        index,
+        name: file.name,
+        uid: '',
+        authJson: '',
+        valid: false,
+        reason: t('page.accounts.importFileEmpty'),
+        selected: false,
+        file: file.name,
+      })
+      continue
+    }
+    for (const row of parsed.rows) {
+      index += 1
+      rows.push({ ...row, index, name: row.name || file.name, file: file.name })
+    }
+  }
+  const valid = rows.filter((row) => row.valid).length
+  return {
+    rows,
+    items: [],
+    text: '',
+    valid,
+    invalid: rows.length - valid,
+  }
+})
+const importRows = computed(() => importPreview.value.rows)
 
 watch(importRows, (rows) => {
   importSelected.value = rows.filter((row) => row.selected).map((row) => row.index)
 })
+
+function pickImportFiles(): void {
+  importFileInput.value?.click()
+}
+
+/** 文件大小（.info 通常几 KB，这里只要求「看得出大小」，不追求单位换行）。 */
+function formatFileSize(bytes: number): string {
+  const value = Number(bytes) || 0
+  if (value < 1024) return value + ' B'
+  if (value < 1024 * 1024) return (value / 1024).toFixed(1) + ' KB'
+  return (value / 1048576).toFixed(1) + ' MB'
+}
+
+async function onImportFilesPicked(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement | null
+  const list = Array.from(input?.files || [])
+  if (!list.length) return
+  importReading.value = true
+  try {
+    const added: Array<{ name: string; size: number; text: string }> = []
+    for (const file of list) {
+      // 上限 8MB：客户端 .info 通常 2~8KB，超过这个量级的一定不是凭证。
+      if (file.size > 8 * 1024 * 1024) {
+        toast.error(t('page.accounts.importFileTooBig', { name: file.name }))
+        continue
+      }
+      try {
+        added.push({ name: file.name, size: file.size, text: await file.text() })
+      } catch {
+        toast.error(t('page.accounts.importFileUnreadable', { name: file.name }))
+      }
+    }
+    if (added.length) {
+      importFiles.value = [...importFiles.value, ...added]
+      importPasting.value = false
+    }
+  } finally {
+    importReading.value = false
+    // 允许再次选择同名文件（否则第二次选同一个文件不触发 change）
+    if (input) input.value = ''
+  }
+}
+
+function removeImportFile(index: number): void {
+  importFiles.value = importFiles.value.filter((_, item) => item !== index)
+}
 
 function toggleImportRow(index: number, checked: boolean): void {
   const next = new Set(importSelected.value)
@@ -155,7 +274,12 @@ async function submitImport(): Promise<void> {
     const snapshot = await importAccountsAsync({
       storage: importStorageOf(props.spec),
       items: importMode.value === 'items' ? rows.map((row) => ({ name: row.name, auth_json: row.authJson })) : [],
-      text: importMode.value === 'text' ? importText.value : '',
+      // text 模式（各平台备份形态不同）：把选中的文件原文拼起来一起交给后端。
+      text: importMode.value === 'text'
+        ? (importFiles.value.length
+            ? rows.map((row) => row.authJson || '').filter(Boolean).join('\n')
+            : importText.value)
+        : '',
       verify: importVerify.value,
     })
     close()
@@ -188,6 +312,15 @@ const scanTarget = computed(() => scanTargetOf(props.spec))
 async function loadScan(): Promise<void> {
   scanLoading.value = true
   scanError.value = ''
+  if (localScanBlocked.value) {
+    // 部署关掉了这一族：不发请求（一定是 404），直接把原因写在抽屉里。
+    scanRows.value = []
+    scanPayload.value = null
+    scanPlatformPayload.value = null
+    scanLoading.value = false
+    scanError.value = localScanReason.value
+    return
+  }
   try {
     if (scanTarget.value.generic) {
       const payload = await scanLocalAccounts()
@@ -223,6 +356,10 @@ function toggleScanRow(file: string, checked: boolean): void {
 }
 
 async function submitScan(): Promise<void> {
+  if (localScanBlocked.value) {
+    toast.warning(localScanReason.value)
+    return
+  }
   if (!scanSelected.value.length) {
     toast.error(t('page.accounts.scanSelectFirst'))
     return
@@ -254,7 +391,29 @@ const phoneBusy = ref(false)
 const phoneCountdown = ref(0)
 const phoneErrors = ref<Record<string, string>>({})
 const phoneNeedsPassword = ref(false)
+//: 手机号关联多个账号时的候选（个人号 / 企业号），由前端弹框让用户选。
+const phoneChoices = ref<Array<{ index: number; name: string; hint: string }>>([])
+const phoneChoiceOpen = ref(false)
+const phoneChoiceBusy = ref(false)
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+
+/**
+ * 归一化后端给的候选账号。
+ *
+ * `index` 是服务端会话里的下标（不是 OneID 的 account_id）；只认整数，
+ * 因为提交时原样回给 `/api/login/select`。
+ */
+function normalizeChoices(raw: unknown): Array<{ index: number; name: string; hint: string }> {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item, pos) => {
+    const row = (item || {}) as Record<string, unknown>
+    return {
+      index: Number(row.index ?? pos),
+      name: String(row.name || '').trim() || `账号 ${pos + 1}`,
+      hint: String(row.hint || '').trim(),
+    }
+  }).filter(row => Number.isInteger(row.index) && row.index >= 0)
+}
 
 function stopCountdown(): void {
   if (countdownTimer) {
@@ -286,6 +445,9 @@ function resetPhone(): void {
   phoneErrors.value = {}
   phoneCountdown.value = 0
   phoneNeedsPassword.value = false
+  phoneChoices.value = []
+  phoneChoiceOpen.value = false
+  phoneChoiceBusy.value = false
 }
 
 function phoneForm(): PhoneForm {
@@ -333,16 +495,52 @@ async function onVerifyPhone(): Promise<void> {
       toast.info(t('page.accounts.phoneNeedPassword'))
       return
     }
-    const name = typeof result.name === 'string' ? result.name : ''
-    toast.success(name ? t('page.accounts.phoneAddedNamed', { name }) : t('page.accounts.phoneAdded'))
-    close()
-    resetPhone()
-    emit('added')
+    // 多账号：不能替用户选（上游默认给的第一个常常是企业号）。
+    if (result.needs_account || result.needsAccount) {
+      const rows = normalizeChoices(result.accounts)
+      if (!rows.length) throw new Error(t('page.accounts.phoneChooseFailed'))
+      phoneChoices.value = rows
+      phoneChoiceOpen.value = true
+      return
+    }
+    finishPhone(result)
   } catch (error) {
     toast.error(failureText(t('page.accounts.phoneFailed'), error))
   } finally {
     phoneBusy.value = false
   }
+}
+
+/** 用户选好账号后继续登录（与验证码成功后的收尾完全一致）。 */
+async function onChooseAccount(index: number): Promise<void> {
+  if (phoneChoiceBusy.value) return
+  phoneChoiceBusy.value = true
+  try {
+    const result = await selectPhoneAccount(props.spec, phoneForm(), phoneSession.value, index, t)
+    if (result.needs_account || result.needsAccount) {
+      const rows = normalizeChoices(result.accounts)
+      if (rows.length) phoneChoices.value = rows
+      return
+    }
+    phoneChoiceOpen.value = false
+    finishPhone(result)
+  } catch (error) {
+    toast.error(failureText(t('page.accounts.phoneFailed'), error))
+  } finally {
+    phoneChoiceBusy.value = false
+  }
+}
+
+function finishPhone(result: Record<string, unknown>): void {
+  // 服务端把账号名放在 account.name 里；也兼容直接回 name 的实现。
+  const account = (result.account || {}) as Record<string, unknown>
+  const name = typeof account.name === 'string'
+    ? account.name
+    : (typeof result.name === 'string' ? result.name : '')
+  toast.success(name ? t('page.accounts.phoneAddedNamed', { name }) : t('page.accounts.phoneAdded'))
+  close()
+  resetPhone()
+  emit('added')
 }
 
 /* ---------------- 浏览器授权 ---------------- */
@@ -578,6 +776,8 @@ function prepare(kind: AddDrawerKind): void {
   if (kind === 'import') {
     importText.value = ''
     importSelected.value = []
+    importFiles.value = []
+    importPasting.value = false
     importVerify.value = defaultVerify(props.spec)
   }
   if (kind === 'manual') {
@@ -663,9 +863,41 @@ function submit(): void {
     </template>
 
     <template v-else-if="kind === 'import'">
+      <!-- 主路径：选 .info 文件（工作台/客户端 data 目录里的那种，一个文件一个号） -->
+      <div class="acc-filebar">
+        <Btn variant="default" size="sm" :loading="importReading" @click="pickImportFiles">
+          {{ t('page.accounts.importPickFiles') }}
+        </Btn>
+        <span class="acc-hint acc-hint--flat">{{ t('page.accounts.importPickHint') }}</span>
+      </div>
+      <input
+        ref="importFileInput"
+        class="hidden-input"
+        type="file"
+        multiple
+        accept=".info,.json,.txt,application/json,text/plain"
+        @change="onImportFilesPicked"
+      />
+      <ul v-if="importFiles.length" class="acc-files">
+        <li v-for="(file, index) in importFiles" :key="file.name + index" class="acc-files__row">
+          <span class="acc-files__name" :title="file.name">{{ file.name }}</span>
+          <span class="acc-muted tnum">{{ formatFileSize(file.size) }}</span>
+          <Btn variant="quiet" size="sm" @click="removeImportFile(index)">
+            {{ t('page.accounts.importFileRemove') }}
+          </Btn>
+        </li>
+      </ul>
+
+      <button
+        type="button"
+        class="acc-paste-toggle"
+        @click="importPasting = !importPasting"
+      >
+        {{ importPasting ? t('page.accounts.importPasteHide') : t('page.accounts.importOrPaste') }}
+      </button>
       <FormField
+        v-if="importPasting && !importFiles.length"
         :label="t('page.accounts.importPaste')"
-        required
         :hint="importMode === 'items' ? t('page.accounts.importHintItems') : t('page.accounts.importHintText')"
       >
         <n-input
@@ -676,6 +908,7 @@ function submit(): void {
           placeholder='{"uid":"...","auth":{...}}'
         />
       </FormField>
+
       <p class="acc-hint">
         {{ t('page.accounts.importParsed', { valid: importPreview.valid }) }}<template v-if="importPreview.invalid">{{
           t('page.accounts.importParsedInvalid', { invalid: importPreview.invalid })
@@ -784,6 +1017,31 @@ function submit(): void {
           })
         }}
       </p>
+      <!-- 一个手机号挂多个账号（个人号 + 企业号）时必须让用户选：
+           上游默认回第一个，往往就是企业号 —— 直接采用等于替用户选了租户。 -->
+      <n-modal
+        v-model:show="phoneChoiceOpen"
+        preset="card"
+        class="acc-account-choice"
+        :title="t('page.accounts.phoneChooseTitle')"
+        :mask-closable="!phoneChoiceBusy"
+        :closable="!phoneChoiceBusy"
+      >
+        <p class="acc-hint">{{ t('page.accounts.phoneChooseHint') }}</p>
+        <div class="acc-account-choice__list">
+          <button
+            v-for="item in phoneChoices"
+            :key="item.index"
+            type="button"
+            class="acc-account-choice__item"
+            :disabled="phoneChoiceBusy"
+            @click="onChooseAccount(item.index)"
+          >
+            <strong>{{ item.name }}</strong>
+            <span v-if="item.hint">{{ item.hint }}</span>
+          </button>
+        </div>
+      </n-modal>
     </template>
 
     <template v-else>
@@ -878,6 +1136,59 @@ function submit(): void {
   font-size: var(--fs-small);
 }
 
+/* 「选 .info 文件」入口：导入的主路径，放在预览列表上方。 */
+.acc-filebar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding: var(--sp-2);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface-2);
+}
+
+.acc-files {
+  list-style: none;
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.acc-files__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: var(--fs-small);
+}
+
+.acc-files__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+
+.acc-paste-toggle {
+  margin-top: var(--sp-2);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--brand);
+  font-size: var(--fs-small);
+  cursor: pointer;
+}
+
+.hidden-input {
+  display: none;
+}
+
 .acc-verify {
   margin-top: var(--sp-3);
 }
@@ -937,6 +1248,52 @@ function submit(): void {
 .acc-phone__country {
   width: 168px;
   flex: none;
+}
+
+/* 多账号选择弹框：一行一个账号，名字为主、身份来源为副。 */
+.acc-account-choice {
+  max-width: 460px;
+}
+
+.acc-account-choice__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+
+.acc-account-choice__item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 8px);
+  background: var(--surface-2, transparent);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.acc-account-choice__item:hover:not(:disabled),
+.acc-account-choice__item:focus-visible {
+  border-color: var(--accent);
+}
+
+.acc-account-choice__item:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.acc-account-choice__item strong {
+  font-weight: 600;
+}
+
+.acc-account-choice__item span {
+  color: var(--text-3);
+  font-size: 12px;
 }
 
 .acc-steps {

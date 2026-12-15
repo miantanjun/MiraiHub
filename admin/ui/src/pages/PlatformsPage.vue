@@ -292,6 +292,11 @@ function confirmDisable(card: PlatformCard): Promise<boolean> {
 }
 
 async function scanOne(card: PlatformCard): Promise<void> {
+  if (platformStore.localScanAllowed === false) {
+    // 部署关掉了本机扫描：平时按钮已是禁用态，这里兜住快捷键 / 旧缓存触发的路径。
+    toast.warning(platformStore.localScanReason || t('add.method.scanBlocked'))
+    return
+  }
   const spec = platforms.value.find((item) => item.id === card.id)
   const plan = scanPlanFor(spec)
   if (!spec || !plan) {
@@ -391,7 +396,11 @@ function menuOptions(card: PlatformCard): DropdownOption[] {
     {
       label: t('page.platforms.menu.scan'),
       key: 'scan',
-      disabled: !card.actions.some((item) => item.name === 'scan'),
+      // 两个禁用来源：平台没声明 scan 动作 / 部署关掉了本机扫描（APP_ENV=prod）。
+      // 后者以前是可点的，点下去只有「扫描本机失败：Not Found」。
+      disabled:
+        platformStore.localScanAllowed === false ||
+        !card.actions.some((item) => item.name === 'scan'),
     },
     { label: t('page.platforms.menu.export'), key: 'export' },
   ]
@@ -435,6 +444,12 @@ function onMenuSelect(card: PlatformCard, key: string | number): void {
       openImport(card.storage)
       return
     }
+    // 批量注册要参数，跳到账号池并带上 mode，由那边拉起表单
+    if (action === 'batch-register') {
+      platformStore.setCurrent(card.id, card.realm || '')
+      void router.push({ path: '/accounts', query: { mode: 'batch-register' } })
+      return
+    }
     // 其余平台动作（签到 / 刷新额度 / 授权登录…）在账号池按账号执行（S25/S26）
     platformStore.setCurrent(card.id, card.realm || '')
     toast.info(t('page.platforms.toast.actionsInAccounts', { name: card.label }))
@@ -451,6 +466,10 @@ const scanResults = ref<PlatformScanResult[]>([])
 
 async function scanAll(): Promise<void> {
   if (scanningAll.value) return
+  if (platformStore.localScanAllowed === false) {
+    toast.warning(platformStore.localScanReason || t('add.method.scanBlocked'))
+    return
+  }
   if (!platforms.value.length) {
     toast.error(t('page.platforms.scan.notReady'))
     return

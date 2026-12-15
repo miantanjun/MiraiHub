@@ -419,6 +419,16 @@ async function copyFullKey(row: KeyRow): Promise<void> {
     if (ok) toast.success(t('page.keys.toast.copied'))
     else toast.error(t('common.copyFailed'))
   } catch (error) {
+    // 410 = 明文取不出来（建于查看功能前 / secret 轮换过）。Key 本身没坏，
+    // 直接把这个 Key 的「查看」弹窗打开 —— 里面有原因和「重设 Key 值」按钮，
+    // 比丢一句 toast 让用户自己去删了重建强。
+    if (error instanceof ApiError && error.status === 410) {
+      // 文案保持「读取 Key失败：<原因>」（与其它行操作一致），同时把查看弹窗打开 ——
+      // 弹窗里有结构化的原因和「重设 Key 值」按钮，用户不用删了重建。
+      toast.error(failureText(t('page.keys.action.read'), error))
+      openReveal(row)
+      return
+    }
     toast.error(failureText(t('page.keys.action.read'), error))
   }
 }
@@ -788,7 +798,7 @@ onBeforeUnmount(() => {
       </template>
     </NModal>
 
-    <KeyRevealModal v-model:show="revealOpen" :row="revealRow" />
+    <KeyRevealModal v-model:show="revealOpen" :row="revealRow" @rotated="silently(loadKeys)" />
     <KeyUsageDrawer v-model:show="usageOpen" :row="usageRow" />
     <KeyIpsDrawer v-model:show="ipOpen" :row="ipRow" />
     <KeyModelsDrawer v-model:show="modelsOpen" :models="models" :total="chips.total" />

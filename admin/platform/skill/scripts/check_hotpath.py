@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -70,11 +71,17 @@ def skip(name: str, why: str) -> None:
     print("  [SKIP] %s  (%s)" % (name, why))
 
 
+class _SkipCase(Exception):
+    """用例自己判定「本部署没有可验的数据」——不算失败。"""
+
+
 def check(name: str, fn) -> None:
     """跑一个断言函数；抛 AssertionError / Exception 都算 FAIL，但不中断。"""
     try:
         detail = fn()
         ok(name, detail if isinstance(detail, str) else "")
+    except _SkipCase as exc:
+        skip(name, str(exc))
     except AssertionError as exc:
         bad(name, str(exc) or "断言失败")
     except Exception as exc:  # noqa: BLE001
@@ -131,8 +138,17 @@ def main() -> int:
                 "chunked 请求会丢后缀路由")))
     check("GET → 不预读（否则下游卡死）", lambda: (
         _assert(peek("GET", None) is False, "GET 不该预读")))
-    check("POST >32MB → 不预读（内存保护，须有 warning）", lambda: (
-        _assert(peek("POST", 64 * 1024 * 1024) is False, "超大 body 不该预读")))
+    def peek_flag(method: str, size: int | None) -> tuple[bool, bool]:
+        sc = scope_of(method, size)
+        ok = d._should_peek(Request(sc, receive=None))
+        return ok, bool(sc.get("_wb_peek_prefix"))
+
+    check("POST >32MB → 前缀预读 + 标记（不能丢掉模型名）", lambda: (
+        _assert(peek_flag("POST", 64 * 1024 * 1024) == (True, True),
+                "超限必须进前缀预读并置 _wb_peek_prefix：放弃预读 = 拿不到 model "
+                "= 落默认平台 → 400「模型不存在或已被禁用」"),
+        _assert(peek_flag("POST", 300) == (True, False),
+                "小 body 不该带前缀标记")))
 
     # ---------------- 2. 模型名提取 ----------------
     section("2. 从 body 取模型名（大 body 也要取到）")
@@ -154,6 +170,44 @@ def main() -> int:
     check("model 在 8KB 之后 → JSON 兜底", lambda: _assert(
         d._model_of_body(late_body) == "glm-5.3-flash-loomy",
         "兜底失败，取到 %r" % d._model_of_body(late_body)))
+
+    # ---------------- 2.5 改写 model：不许整段解析（事件循环杀手） ----------------
+    section("2.5 改写 model：字节拼接，不许整段 loads/dumps")
+
+    def rewrite_case():
+        """`loop_watch` 2026-12-08 抓到的那次卡死就在这条路上。"""
+        body = json.dumps({
+            "model": "deepseek-v4.1-flash",
+            "stream": True,
+            "messages": [{"role": "user", "content": "U" * 2_000_000}],
+        }).encode()
+        d._rewrite_memo = None
+        t0 = time.perf_counter()
+        out = d._replace_model(body, "DeepSeek-V4.1-Flash")
+        spent = (time.perf_counter() - t0) * 1000
+        payload = json.loads(out)
+        _assert(payload["model"] == "DeepSeek-V4.1-Flash", "model 没改对")
+        _assert(len(payload["messages"][0]["content"]) == 2_000_000, "内容被改坏")
+        _assert(spent < 60,
+                "2MB body 改写用了 %.1f ms（整段解析回来了？）" % spent)
+        return "2MB / %.1f ms" % spent
+
+    check("2MB body 改写 < 60 ms", rewrite_case)
+
+    def rewrite_nested_case():
+        """正文里写着 `"model": "evil"` 时，只许改顶层那一个。"""
+        body = json.dumps({
+            "model": "a",
+            "messages": [{"role": "user",
+                          "content": 'log {"model": "evil"}'}],
+        }).encode()
+        out = json.loads(d._replace_model(body, "b"))
+        _assert(out["model"] == "b", "顶层没改")
+        _assert(out["messages"][0]["content"].endswith('"evil"}'),
+                "用户正文被改坏：%r" % out["messages"][0]["content"])
+        return "顶层改、正文不动"
+
+    check("正文里的 model 不被误伤", rewrite_nested_case)
 
     # ---------------- 3. 平台后缀 ----------------
     section("3. 平台后缀解析")
@@ -291,15 +345,25 @@ def main() -> int:
         from admin.db import SessionLocal
         db = SessionLocal()
         try:
-            pairs = [("glm-5.3-flash", "loomy", "GLM-5.3-Flash"),
-                     ("deepseek-v4.1-flash", "trae", "DeepSeek-V4.1-Flash")]
+            # 单平台 / 部分平台部署（只开 workbuddy + xingchi）根本没有 loomy /
+            # trae 的模型行，反查找不到是「没数据可验」，不是不变量被破坏。
+            # 只验本库真实存在的平台；一对都没有才跳过整项。
+            from sqlalchemy import text
+            present = {str(r[0]) for r in db.execute(text(
+                "select distinct platform from model_configs"))}
+            pairs = [(s, p, e) for (s, p, e) in [
+                ("glm-5.3-flash", "loomy", "GLM-5.3-Flash"),
+                ("deepseek-v4.1-flash", "trae", "DeepSeek-V4.1-Flash"),
+            ] if p in present]
+            if not pairs:
+                raise _SkipCase("本部署未接入 loomy / trae（无模型行）")
             misses = []
             for slug, storage, expect in pairs:
                 got = mr.upstream_of_in_platform(slug, storage, db)
                 if got.lower() != expect.lower():
                     misses.append("%s@%s → %r（期望 %r）" % (slug, storage, got, expect))
             _assert(not misses, "；".join(misses))
-            _assert(mr.upstream_of_in_platform("明显不存在的模型", "loomy", db) == "",
+            _assert(mr.upstream_of_in_platform("明显不存在的模型", pairs[0][1], db) == "",
                     "找不到时必须返回空串（不许猜）")
         finally:
             db.close()
@@ -362,6 +426,74 @@ def main() -> int:
         check("声明 ↔ 前端 ACTION_META 对齐", meta_case)
     except Exception as exc:  # noqa: BLE001
         skip("raccoon actions", str(exc)[:60])
+
+    # ---------------- 11. 选路候选缓存（事件循环里最贵的一段同步 SQL） ----------------
+    section("11. 选路候选缓存：命中时不许再碰数据库")
+
+    def candidates_cache_case():
+        """一个候选 = 每平台 3 次查询，7 个平台 20+ 次 MySQL 往返，全在事件循环上。
+
+        缓存失效时不会有任何报错，只会让并发请求排队 —— 所以必须钉住「命中
+        就短路」这个行为，而不是只看返回值对不对。
+        """
+        calls = {"n": 0}
+        original = d._candidates_uncached
+
+        def fake(db, model, key):
+            calls["n"] += 1
+            return [("workbuddy", "", "deepseek-v4.1-flash")]
+
+        class FakeKey:
+            id = 1
+            account_id = None
+            account_ids = ""
+            group_id = 0
+            platform = "workbuddy"
+            aggregate = True
+
+        d._cand_cache.clear()
+        d._candidates_uncached = fake
+        try:
+            first = d._candidates_for_model(None, "deepseek-v4.1-flash", FakeKey())
+            second = d._candidates_for_model(None, "deepseek-v4.1-flash", FakeKey())
+            _assert(calls["n"] == 1,
+                    "查了 %d 次库 —— 缓存没生效" % calls["n"])
+            _assert(first == second, "两次结果不一致")
+            second.append(("nope", "", ""))     # 改返回值的副本
+            third = d._candidates_for_model(None, "deepseek-v4.1-flash", FakeKey())
+            _assert(len(third) == 1,
+                    "调用方改返回值污染了缓存：%r" % (third,))
+        finally:
+            d._candidates_uncached = original
+            d._cand_cache.clear()
+        return "2 次调用只查 1 次库"
+
+    check("候选缓存命中短路", candidates_cache_case)
+
+    def candidates_key_case():
+        """不同 Key / 不同平台绑定不能共用一份候选（会跨用户漏号池）。"""
+        class A:
+            id, account_id, account_ids, group_id, aggregate = 1, None, "", 0, True
+            platform = "workbuddy"
+
+        class B:
+            id, account_id, account_ids, group_id, aggregate = 1, None, "", 0, True
+            platform = ""
+
+        class C:
+            id, account_id, account_ids, group_id, aggregate = 2, None, "", 0, True
+            platform = "workbuddy"
+
+        keys = {d._cand_key("m", A()), d._cand_key("m", B()),
+                d._cand_key("m", C()), d._cand_key("M", A())}
+        # 期望：A 与 `"M"` 合并成一条（模型名大小写折叠），
+        # B（平台绑定不同）、C（Key id 不同）各一条 —— 共 3 条。
+        _assert(len(keys) == 3,
+                "缓存键维度不对（得到 %d 个不同键，期望 3 个：模型名折叠、"
+                "平台绑定、Key id）" % len(keys))
+        return "3 个维度"
+
+    check("缓存键按 Key 与平台绑定隔离", candidates_key_case)
 
     # ---------------- 汇总 ----------------
     print("\n" + "-" * 64)

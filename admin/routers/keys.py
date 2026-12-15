@@ -338,6 +338,100 @@ def create_key(body: KeyIn, _: bool = Depends(require_admin), db: Session = Depe
     }
 
 
+@router.post("/{key_id}/regenerate")
+def regenerate_key(key_id: int, request: Request, _: bool = Depends(require_admin),
+                   db: Session = Depends(get_db)):
+    """原地重设 Key 的**值**：id / 名字 / 分组 / 额度 / 账号绑定全部不变。
+
+    ## 为什么需要它
+
+    `key_full` 是 AES-GCM 密文，密钥由 `ADMIN_SECRET_KEY`（没配时回落
+    `ADMIN_JWT_SECRET`）派生。**只要轮换过那个 secret，历史密文就解不开**，
+    于是 `GET /{id}/view` 回 410，文案还是「该 Key 创建于「查看功能」上线前，
+    完整值未存储」—— 用户看到的是「我的 Key 是不是过期了/坏了」，而实际上：
+
+      * Key **本身照常可用**（鉴权只看 `key_hash`，与密文无关）；
+      * 丢的只是「明文还能不能再显示一次」这一个能力。
+
+    真实场景里 410 有两个来源，必须分开说（见 `_key_full_error`）：
+      1. 真的建于查看功能上线前（当时根本没存 `key_full`）；
+      2. 存过，但 secret 轮换后解不开。
+
+    ## 这个接口做什么
+
+    重新生成一把随机 Key，覆盖 `key_hash` / `key_prefix` / `key_full`，
+    **原 Key 立刻失效、新 Key 生效**，但绑定的账号 / 分组 / 额度原样保留。
+    客户端只要把新值换进去即可，不用重建 Key、不用重配额度与账号绑定。
+
+    响应里带新明文（只此一次，与创建接口一致），并写一条审计。
+    """
+    k = db.query(ApiKey).filter(ApiKey.id == key_id).first()
+    if not k:
+        raise HTTPException(status_code=404, detail="Key 不存在")
+    raw = _gen_key()
+    k.key_hash = hash_key(raw)
+    k.key_prefix = raw[:14]
+    k.key_full = _encode_key(raw)
+    _commit_key(db)
+    db.refresh(k)
+    audit_secret_access(request, "api_key_regenerate", "key#%s %s" % (k.id, k.key_prefix or ""))
+    return {
+        "id": k.id,
+        "name": k.name,
+        "key": raw,
+        "key_prefix": k.key_prefix,
+        "group_id": int(k.group_id or 0),
+        "account_id": k.account_id,
+        "account_ids": _json_list(k.account_ids),
+        "platform": k.platform or "",
+        "unlimited": bool(k.unlimited),
+        "credit_limit": float(k.credit_limit or 0),
+        "credit_used": float(k.credit_used or 0),
+        "note": "旧值已失效，请把新值换到客户端",
+    }
+
+
+def _json_list(value) -> list:
+    """`account_ids` 列（JSON 字符串）→ 列表；坏数据按空处理。"""
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in parsed if isinstance(item, int)] if isinstance(parsed, list) else []
+
+
+def _key_full_error(k: ApiKey) -> dict:
+    """`view` 回 410 时给前端的结构化原因（前端据此决定显示哪句文案、给哪个按钮）。
+
+    两种成因差别很大，不能共用一句「创建于查看功能上线前」：
+      * `never_stored` —— 那时还没有 `key_full` 列，库里确实是空的；
+      * `secret_rotated` —— 存过，但用当前 secret 解不开（轮换过 `ADMIN_JWT_SECRET`
+        / `ADMIN_SECRET_KEY`，或者从别的部署搬过库）。
+    两者都能用 `POST /api/keys/{id}/regenerate` 原地修好，但只有后者会让用户
+    以为「Key 过期了」—— 文案必须说清「Key 本身没坏」。
+    """
+    stored = str(getattr(k, "key_full", "") or "")
+    if not stored:
+        return {
+            "reason": "never_stored",
+            "message": ("该 Key 创建于「查看功能」上线前，完整值当时没有落库。"
+                        "Key 本身照常可用；想再看一次明文，可用「重设 Key 值」原地换一把"
+                        "（分组、额度、账号绑定都不变，旧值随即失效）。"),
+            "key_still_works": True,
+        }
+    return {
+        "reason": "secret_rotated",
+        "message": ("完整值已存过，但当前服务密钥解不开它（ADMIN_JWT_SECRET / "
+                    "ADMIN_SECRET_KEY 被轮换过，或这份库来自别的部署）。"
+                    "**Key 本身没有过期、也照常可用** —— 只有「查看明文」这一个功能受影响。"
+                    "要恢复可查看，用「重设 Key 值」原地换一把，或把旧 secret 填进 "
+                    "ADMIN_SECRET_KEYS_OLD 后重启。"),
+        "key_still_works": True,
+    }
+
+
 @router.get("/{key_id}/view")
 def view_key(key_id: int, request: Request, _: bool = Depends(require_admin),
              db: Session = Depends(get_db)):
@@ -351,7 +445,9 @@ def view_key(key_id: int, request: Request, _: bool = Depends(require_admin),
         raise HTTPException(status_code=404, detail="Key 不存在")
     raw = _decode_key(k.key_full)
     if not raw:
-        raise HTTPException(status_code=410, detail="该 Key 创建于「查看功能」上线前，完整值未存储。建议重新生成一个新 Key。")
+        # 410 仍保留（前端按状态码分支），但 detail 里带上可判别的原因，
+        # 不再让用户以为「Key 过期了」（见 _key_full_error）。
+        raise HTTPException(status_code=410, detail=_key_full_error(k))
     audit_secret_access(request, "api_key_view", "key#%s %s" % (k.id, k.key_prefix or ""))
     return {
         "id": k.id,

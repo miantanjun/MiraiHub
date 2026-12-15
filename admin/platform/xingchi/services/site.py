@@ -129,6 +129,10 @@ def refresh_account(account) -> dict:
                     "degraded": "refresh_token 已失效，仅用 access_token 读到余额；"
                                 "续期需要浏览器重新登录",
                 }
+        low = json.dumps(payload or {}, ensure_ascii=False).lower()
+        if "user_inactive" in low or "not active" in low:
+            raise RuntimeError(f"USER_INACTIVE 站点已禁用该账号（refresh 失败 {status} "
+                               f"{str(payload)[:160]}）")
         raise RuntimeError(f"refresh 失败 {status} {str(payload)[:160]}")
 
     data = payload.get("data") or {}
@@ -172,58 +176,6 @@ def refresh_balance_only(account) -> dict:
     return refresh_account(account)
 
 
-def is_session_dead(message) -> bool:
-    """这条错误是不是「站点会话已经作废」（只能重登，退避重试没用）。"""
-    text = str(message or "").lower()
-    return ("refresh 401" in text or "invalid refresh" in text
-            or "token_expired" in text or "refresh_token_invalid" in text)
-
-
-def relogin(account) -> dict:
-    """用账号里存的邮箱 + 密码重新登录，换回一套全新的 token。
-
-    站点登录接口带 Cloudflare Turnstile，纯 HTTP 打不动
-    （实测 `400 TURNSTILE_VERIFICATION_FAILED`），只能借本机 Chromium
-    过一遍人机验证。所以这条路很慢（几十秒）且需要桌面环境 ——
-    只允许人手触发的「刷新 / 签到」调用，不要放进定时任务。
-
-    返回 `{refresh_token, access_token, balance, user_id, ...}`，落库由调用方做。
-    """
-    from admin.platform.xingchi.services import browser as xbrowser
-
-    info = _info(account)
-    email = str(info.get("uid") or getattr(account, "uid", "") or "").strip()
-    password = str(info.get("password") or "")
-    if not email:
-        raise RuntimeError("凭证里没有邮箱，无法自动重新登录")
-    if not password:
-        raise RuntimeError("凭证里没有密码，无法自动重新登录")
-
-    got = xbrowser.relogin(email, password)
-    out = {
-        "refresh_token": got.get("refresh_token"),
-        "access_token": got.get("auth_token"),
-        "user_id": got.get("user_id"),
-        "balance": got.get("balance"),
-    }
-    # localStorage 里的 user.balance 可能是登录前那一页的旧值，再打一次
-    # /auth/me 才是准的（同时能拿到并发数与站点状态）。
-    access = out.get("access_token")
-    if access:
-        status, payload = _req("/api/v1/auth/me?timezone=Asia%2FShanghai", token=access)
-        if status == 200 and payload.get("code") == 0:
-            data = payload.get("data") or {}
-            out["balance"] = data.get("balance")
-            out["concurrency"] = data.get("concurrency")
-            out["user_id"] = data.get("id") or out.get("user_id")
-            out["site_status"] = data.get("status")
-        else:
-            logger.info("星驰重登后读 /auth/me 失败 %s：%s", status, str(payload)[:120])
-    if not out.get("refresh_token"):
-        raise RuntimeError("登录成功但站点没有返回 refresh_token")
-    return out
-
-
 # ---------------------------------------------------------------------------
 # 签到
 # ---------------------------------------------------------------------------
@@ -236,7 +188,13 @@ def checkin_account(account) -> dict:
             return {"supported": True, "ok": False, "error": "缺少 refresh_token"}
         st, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
         if st != 200 or payload.get("code") != 0:
-            return {"supported": True, "ok": False, "error": f"refresh {st}"}
+            banned = "user_inactive" in json.dumps(payload or {}, ensure_ascii=False).lower() \
+                or "not active" in json.dumps(payload or {}, ensure_ascii=False).lower()
+            out = {"supported": True, "ok": False, "error": f"refresh {st}"}
+            if banned:
+                out["banned"] = True
+                out["ban_detail"] = f"refresh {st} {str(payload)[:200]}"
+            return out
         data = payload.get("data") or {}
         token = data.get("access_token")
         st2, res = _req("/api/v1/user/checkin", method="POST", token=token)
@@ -331,6 +289,10 @@ def provision_fast(account, *, group_id: int = 3, key_name: str = "miraihub-auto
 
     st, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
     if st != 200 or payload.get("code") != 0:
+        low = json.dumps(payload or {}, ensure_ascii=False).lower()
+        if "user_inactive" in low or "not active" in low:
+            raise RuntimeError(f"USER_INACTIVE 站点已禁用该账号（refresh 失败 {st} "
+                               f"{str(payload)[:140]}）")
         raise RuntimeError(f"refresh 失败 {st} {str(payload)[:140]}")
     data = payload.get("data") or {}
     access = data.get("access_token") or ""
@@ -404,10 +366,13 @@ def diagnose_bans(accounts, db) -> dict:
             continue
         low = json.dumps(payload or {}, ensure_ascii=False).lower()
         if "user_inactive" in low or "not active" in low:
-            acc.status = "disabled"
+            from admin.platform.xingchi.services import accounts as _accounts
+
+            detail = json.dumps(payload or {}, ensure_ascii=False)[:300]
+            _accounts.mark_site_banned(
+                None, acc, detail=detail,
+                reason="USER_INACTIVE 站点已禁用该账号（diagnose_bans）")
             acc.last_err_msg = "USER_INACTIVE 站点已禁用该账号"
-            info["site_status"] = "banned"
-            acc.auth_json = json.dumps(info, ensure_ascii=False)
             db.add(acc)
             out["banned"].append({"id": acc.id, "email": acc.uid})
         elif status == 200 and (payload or {}).get("code") == 0:

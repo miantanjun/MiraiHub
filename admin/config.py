@@ -49,7 +49,36 @@ class Settings:
     # 单账号并发上限（MAX_IN_FLIGHT）才是真正的背压手段 —— 时限放长
     # 不会让吞吐变差，只会让慢请求有机会跑完。
     GATEWAY_REQUEST_TIMEOUT = max(1.0, min(900.0, float(os.getenv("ADMIN_GATEWAY_REQUEST_TIMEOUT", "300"))))
-    JOIN_MAX_CONCURRENT = max(1, int(os.getenv("ADMIN_JOIN_MAX_CONCURRENT", "4")))
+    # ---- 公开注册入口（/join 与 /api/join/*）的准入 ----
+    #
+    # 2026-12-02 报障：群里多个人同时接码，只要有一个人卡住，其余人全被
+    # 503 `join_capacity` 挡住。根因是这里只有一把**全局**计数（默认 4）：
+    # 谁先占满谁就把整个公开入口锁死 —— 连 `/api/join/official/poll` 这种
+    # 2.5 秒一拍的轮询都在吃同一个名额。
+    #
+    # 现在全局名额只负责保护线程池，单 IP 另有更小的名额，「谁卡住谁自己等」。
+    # 默认 8 与 `wb_login.MAX_CONCURRENT_UPSTREAM`(8) 对齐：准入层放进来的
+    # 请求正好被上游闸门全接住，不会在第二道门口堆积。
+    JOIN_MAX_CONCURRENT = max(1, int(os.getenv("ADMIN_JOIN_MAX_CONCURRENT", "8")))
+    #: 单个客户端（IP）同时在途的注册请求上限。占不满全局名额，别人永远有位置。
+    JOIN_MAX_PER_CLIENT = max(1, int(os.getenv("ADMIN_JOIN_MAX_PER_CLIENT", "3")))
+    #: 名额满时的排队时长（秒）。0 = 立刻 503（旧行为）。
+    JOIN_ADMIT_WAIT = max(0.0, min(60.0, float(os.getenv("ADMIN_JOIN_ADMIT_WAIT", "8"))))
+    #: 上游登录闸门满时的排队时长（秒）。0 = 立刻 503（旧行为）。
+    JOIN_UPSTREAM_WAIT = max(0.0, min(60.0, float(os.getenv("ADMIN_JOIN_UPSTREAM_WAIT", "5"))))
+
+    # ---- 短信发码预算（见 admin/sms_budget.py）----
+    #
+    # 旧实现是三个进程级全局变量：任何人发码成功 → 全体静默 60 秒；任何人
+    # 触发图形验证码 → 全体封 300 秒；全服务每小时只有 10 条额度 —— 等于把
+    # 公开入口串行化，一个人就能按停整站。现在四层互相独立，只惩罚触发者。
+    SMS_MOBILE_INTERVAL = max(0, int(os.getenv("ADMIN_SMS_MOBILE_INTERVAL", "60")))
+    SMS_MAX_PER_HOUR = max(0, int(os.getenv("ADMIN_SMS_MAX_PER_HOUR", "10")))
+    SMS_GLOBAL_PER_MINUTE = max(1, int(os.getenv("ADMIN_SMS_GLOBAL_PER_MINUTE", "30")))
+    SMS_DEGRADED_PER_MINUTE = max(1, int(os.getenv("ADMIN_SMS_DEGRADED_PER_MINUTE", "5")))
+    SMS_FAIL_COOLDOWN = max(0.0, float(os.getenv("ADMIN_SMS_FAIL_COOLDOWN", "60")))
+    SMS_CAPTCHA_COOLDOWN = max(0.0, float(os.getenv("ADMIN_SMS_CAPTCHA_COOLDOWN", "300")))
+    SMS_DEGRADE_SECONDS = max(0.0, float(os.getenv("ADMIN_SMS_DEGRADE_SECONDS", "30")))
     # 每个 Key 的每分钟请求数 / 同时在途数（Key 上填了值就以 Key 为准）。
     #
     # 2026-11-04 实测（单 Key，逐档加压，5 个平台 × 1~32 并发）：

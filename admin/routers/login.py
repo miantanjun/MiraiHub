@@ -35,7 +35,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from admin import sms_budget
 from admin import wb_login
+from admin.config import settings
 from admin.db import get_db
 from admin import join_invite
 from admin.models import Account
@@ -47,69 +49,30 @@ _logger = logging.getLogger("admin.wb_login_router")
 router = APIRouter(prefix="/api/login", tags=["login"])
 #: 自助注册用的公开路由（不需要后台登录态、也不需要邀请码）。
 
-#: 同一出口 IP、同一手机号两次发码的最小间隔（秒）。
+#: 同一手机号两次发码的最小间隔（秒）。`SMS_MOBILE_INTERVAL` 的默认值。
 SMS_MIN_INTERVAL = 60
-#: 同一 IP 每小时最多发码次数（防有人拿我们的出口 IP 刷短信）。
+#: 单个 IP 每小时最多发码次数。`SMS_MAX_PER_HOUR` 的默认值。
 SMS_MAX_PER_HOUR = 10
 
-#: 发码节流表。
-#:   ip -> [时间戳...]        按小时封顶
-#:   mobile -> 上次发码时间戳  按号码 60s 间隔
-#:
-# The upstream observes our shared egress IP, including failed requests.
-_sms_log: dict[str, list[float]] = {}
-_sms_mobile_last: dict[str, float] = {}
-#: FastAPI 的同步端点跑在线程池里，节流表会被并发读写 —— 必须加锁。
-_sms_lock = threading.Lock()
-_sms_exit_last = 0.0
-_sms_exit_blocked_until = 0.0
-_sms_exit_hits: list[float] = []
+#: 发码预算表。**故意暴露这两个 dict**：自测脚本 `clear()` 即清空预算，
+#: 与 `admin.sms_budget` 内部是同一份存储，不会出现两套账。
+_sms_log = sms_budget.ip_hits
+_sms_mobile_last = sms_budget.mobile_last
 
 
 def _check_sms_quota(ip: str, mobile: str = "") -> None:
     """发码节流。超限直接 429。
 
-    * `mobile` 非空时按号码限 60 秒间隔；
-    * 所有客户端共用出口的最小间隔和每小时上限，失败请求也占配额；
-    * 任意情况下按客户端 IP 限每小时 `SMS_MAX_PER_HOUR` 次。
-    """
-    global _sms_exit_last
-    now = time.time()
-    with _sms_lock:
-        _sms_exit_hits[:] = [stamp for stamp in _sms_exit_hits if now - stamp < 3600]
-        if len(_sms_exit_hits) >= SMS_MAX_PER_HOUR:
-            wait = max(1, int(3600 - (now - _sms_exit_hits[0])) + 1)
-            raise HTTPException(429, "短信出口本小时配额已用完，请稍后重试", headers={"Retry-After": str(wait)})
-        wait = max(_sms_exit_last + SMS_MIN_INTERVAL, _sms_exit_blocked_until) - now
-        if wait > 0:
-            seconds = int(wait) + 1
-            raise HTTPException(429, detail=f"短信出口保护中，请 {seconds} 秒后再试",
-                                headers={"Retry-After": str(seconds)})
-        if mobile:
-            last = _sms_mobile_last.get(mobile, 0.0)
-            if last and (now - last) < SMS_MIN_INTERVAL:
-                wait = int(SMS_MIN_INTERVAL - (now - last)) + 1
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"该手机号发送过于频繁，请 {wait} 秒后再试",
-                    headers={"Retry-After": str(wait)})
+    四层互不牵连：号码 60 秒 / 该 IP 每小时 10 次 / 失败冷却（只冷触发它的
+    那个号码）/ 全出口令牌桶。**一个人卡住不会让其他人发不出去**，阈值与
+    实现见 `admin.sms_budget`。
 
-        hits = [t for t in _sms_log.get(ip, []) if now - t < 3600]
-        if len(hits) >= SMS_MAX_PER_HOUR:
-            raise HTTPException(status_code=429,
-                                detail="本小时发送次数已达上限，请稍后再试")
-        hits.append(now)
-        _sms_log[ip] = hits
-        if mobile:
-            _sms_mobile_last[mobile] = now
-        _sms_exit_last = now
-        _sms_exit_hits.append(now)
-        for key in list(_sms_log):
-            if not any(now - stamp < 3600 for stamp in _sms_log[key]):
-                del _sms_log[key]
-        for key, stamp in list(_sms_mobile_last.items()):
-            if now - stamp > 3600:
-                del _sms_mobile_last[key]
+    2026-12-02 之前这里是三个进程级全局变量（`_sms_exit_last` /
+    `_sms_exit_blocked_until` / `_sms_exit_hits`）：任何人发码成功或失败都会
+    把整个公开注册入口对所有人静默 60~300 秒。报障「群里一个人卡住，其他人
+    全接不了码」就是这三行造成的，不是上游限制。
+    """
+    sms_budget.check(ip, mobile)
 
 
 class StartOut(BaseModel):
@@ -129,6 +92,16 @@ class VerifyIn(BaseModel):
     account_id: Optional[int] = None
     #: 是否在拿不到有效凭证时仍写入（**始终为 False** —— 保留字段只为让前端显式表态）
     force: bool = False
+
+
+class SelectAccountIn(BaseModel):
+    """多账号选择：`index` 是 `/verify` 返回的 `accounts[].index`。
+
+    刻意**不用** OneID 的 account_id：那是内部标识，公开入口更不该出现。
+    """
+
+    sid: str
+    index: int
 
 
 def _fail(e: wb_login.WbLoginError, status: int = 400) -> HTTPException:
@@ -161,12 +134,32 @@ def _verify_and_store(sess, code: str, db: Session, account_id: Optional[int] = 
     就等于给号池开了一个后门，而这种不一致极难在 review 里发现。
 
     返回一份内部结构，由调用方决定回显多少（公开端会抹掉 uid / 账号 id）。
+
+    ⚠️ 一个手机号可能同时挂着个人号与企业号。此时**不入库**，返回
+    `{"needs_choice": True, "accounts": [...]}`，由前端弹框让用户选，
+    再用 `wb_login.select_account()` 走完（见 `/select`）。
     """
     try:
         result = wb_login.verify_sms(sess, code)
     except wb_login.WbLoginError as e:
         raise _fail(e, 502)
-    out = _store_verified_credential(result["credential"], result["meta"] or {}, db, account_id=account_id)
+    if result.get("needs_choice"):
+        return {"needs_choice": True, "accounts": result.get("accounts") or []}
+    return _store_login_result(sess, result, db, account_id=account_id)
+
+
+def _select_and_store(sess, index: int, db: Session, account_id: Optional[int] = None) -> dict:
+    """用户在弹框里选好账号之后的收尾（与 `_verify_and_store` 同一套入库逻辑）。"""
+    try:
+        result = wb_login.select_account(sess, int(index))
+    except wb_login.WbLoginError as e:
+        raise _fail(e, 502)
+    return _store_login_result(sess, result, db, account_id=account_id)
+
+
+def _store_login_result(sess, result: dict, db: Session, account_id: Optional[int] = None) -> dict:
+    out = _store_verified_credential(result["credential"], result["meta"] or {}, db,
+                                     account_id=account_id)
     out["invitation"] = wb_login.try_bind_invitation(sess, result["credential"])
     return out
 
@@ -206,6 +199,10 @@ def _store_verified_credential(credential: str, meta: dict, db: Session, account
                      ("enterpriseId", "enterprise_id")):
         if profile.get(src):
             meta[dst] = str(profile[src])
+    # 归属归一：上游会把个人版写成 `enterpriseId: "personal"`（哨兵，不是企业 ID）。
+    # 不清掉的话，个人号会被当成企业版入库 —— 积分页显示「企业版周期额度」，
+    # 请求带 X-Enterprise-Id 后被上游回 14016「企业尚未激活，请重新购买」。
+    meta["enterprise_id"] = wb_login._normalize_enterprise_id(meta.get("enterprise_id"))
 
     uid = meta.get("uid") or wb_login.credential_uid(credential)
 
@@ -366,29 +363,42 @@ def login_send(body: SendIn, request: Request, _: bool = Depends(require_admin))
     return _send_guarded(body, ip)
 
 
+#: 上游把「发太勤」翻译成什么样，各平台文案不一，这里只认关键词。
+_THROTTLE_WORDS = ("频繁", "限制", "rate", "频率")
+
+
+def _is_throttle_error(message: str) -> bool:
+    text = (message or "").lower()
+    return any(word in text for word in _THROTTLE_WORDS)
+
+
 def _send_guarded(body, ip):
-    global _sms_exit_blocked_until
+    key = ""
     try:
         mobile = wb_login.normalize_mobile(body.mobile, body.country_code)
         sess = wb_login.get_session(body.sid)
+        key = body.country_code + ":" + mobile
         with _session_slot(sess, "send"), _upstream_slot("send"):
             if sess.consumed or sess.expired():
                 raise wb_login.WbLoginError("会话已失效", step="session")
             if sess.sms_state_token and (sess.mobile != mobile or sess.country_code != body.country_code.lstrip("+")):
                 raise wb_login.WbLoginError("请先完成当前手机号的验证码验证", step="mobile")
-            _check_sms_quota(ip, body.country_code + ":" + mobile)
+            _check_sms_quota(ip, key)
             # An upstream failure or timeout may still have sent an SMS. Keep the quota.
             try:
                 out = wb_login.send_sms(sess, mobile, body.country_code)
             except wb_login.WbLoginError as error:
-                if error.reason == "need_captcha" or any(word in error.message.lower() for word in ("频繁", "限制", "rate", "频率")):
-                    with _sms_lock:
-                        _sms_exit_blocked_until = time.time() + 300
+                # 冷却只落在**触发者**身上：旧实现写的是全局 `_sms_exit_blocked_until`
+                # （整体封 300 秒），于是群里任何一个人过不了图形验证码，其余人
+                # 五分钟内全都发不出去。现在只有这个号码进冷却，别人不受影响。
+                if error.reason == "need_captcha" or _is_throttle_error(error.message):
+                    sms_budget.note_failure(ip, key, error.reason)
                 raise
     except wb_login.WbLoginError as error:
         response = _fail(error, 400 if error.step in ("mobile", "session") else 502)
         if error.step == "sms_send":
-            response.headers = {"Retry-After": str(max(SMS_MIN_INTERVAL, int(_sms_exit_blocked_until - time.time()) + 1))}
+            response.headers = {"Retry-After": str(max(SMS_MIN_INTERVAL,
+                                                       int(sms_budget.retry_after(ip, key)) + 1))}
         raise response
     except wb_login.httpx.RequestError:
         raise HTTPException(502, detail={"message": "短信发送结果未知，请稍后再试", "step": "sms_send"},
@@ -414,6 +424,36 @@ def login_verify(
 
     with _session_slot(sess, "verify"), _upstream_slot("verify"):
         out = _verify_and_store(sess, body.code, db, account_id=body.account_id)
+    if out.get("needs_choice"):
+        return _account_choice_payload(body.sid, out.get("accounts") or [])
+    return _login_payload(out)
+
+
+@router.post("/select")
+def login_select(
+    body: SelectAccountIn,
+    _: bool = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """多账号时的那一步：用户在前端弹框里选好，再走完登录。
+
+    `index` 来自 `/verify` 的 `accounts[].index`（不是 OneID 的 account_id，
+    对外不暴露内部账号标识）。
+    """
+    try:
+        sess = wb_login.get_session(body.sid)
+    except wb_login.WbLoginError as e:
+        raise _fail(e, 502)
+
+    with _session_slot(sess, "verify"), _upstream_slot("verify"):
+        out = _select_and_store(sess, body.index, db)
+    if out.get("needs_choice"):          # 理论上不会发生，兜住竞态
+        return _account_choice_payload(body.sid, out.get("accounts") or [])
+    return _login_payload(out)
+
+
+def _login_payload(out: dict) -> dict:
+    """登录成功后的统一回执（管理端 / 公开端共用同一套字段）。"""
     return {
         "ok": True,
         "duplicated": out["duplicated"],
@@ -423,6 +463,17 @@ def login_verify(
                   "format": "ok"},
         "account": out["account"],
         "invitation": out.get("invitation"),
+    }
+
+
+def _account_choice_payload(sid: str, accounts: list[dict]) -> dict:
+    """一个手机号挂了多个账号：让前端弹框选，别替用户选。"""
+    return {
+        "ok": True,
+        "needs_account": True,
+        "sid": sid,
+        "message": "该手机号关联了多个账号，请选择要加入号池的那个",
+        "accounts": accounts,
     }
 
 
@@ -439,6 +490,11 @@ def login_status(sid: str, _: bool = Depends(require_admin)):
         "country_code": sess.country_code,
         "code_sent": bool(sess.sms_state_token),
         "consumed": sess.consumed,
+        # 多账号选择：页面刷新后前端能恢复「请选择账号」那一步，
+        # 而不是让用户重新发一次验证码。
+        "awaiting_choice": bool(getattr(sess, "awaiting_choice", False)),
+        "accounts": (wb_login._choice_rows(getattr(sess, "accounts", []))
+                     if getattr(sess, "awaiting_choice", False) else []),
         "retry_after": max(0, int(sess.code_sent_at + SMS_MIN_INTERVAL - time.time()) + 1),
         "age": int(time.time() - sess.created),
     }
@@ -660,11 +716,94 @@ def _schedule_post_login_automation(account_id: int, name: str) -> None:
 #   * 路由层能针对不同端点给不同语义：轮询可以「静默重试」，发码要明确告知。
 
 
+def _official_poll_core(db: Session, sid: str, ticket: str = "") -> dict:
+    """「官方页面接力」的一次轮询：上游拿凭证 → 校验 → 入池。
+
+    返回 `{"done": bool, "masked": str, "reason": str}`；调用方（公开入口
+    `admin.platform.workbuddy.public_auth.poll`）只关心 done 与 masked。
+
+    ## 为什么必须存在这个函数
+
+    2026-12-02 报障：官方登录页已经显示「登录成功，请返回 WorkBuddy 继续使用」，
+    但插件页一直停在「等待授权确认」，直到 5 分钟过期。
+
+    根因很直接：`public_auth.poll()` 调的是
+    `mod._official_poll_core(db, inner_sid, "")`，而 `admin/routers/login.py`
+    里**根本没有这个函数** —— 重构时把轮询逻辑挪进了
+    `wb_login.fetch_credential_by_state`，调用方没跟着改。于是每一拍都是
+    `AttributeError` → 路由 500 → 前端把 500 当成网络抖动继续重试 →
+    界面永远「等待授权确认」。上游那边其实早就把凭证发出来了。
+
+    ## 幂等
+
+    同一会话只入库一次：拿到结果后记在会话对象上（`official_result`），
+    后续轮询直接返回缓存。否则前端每 2.5s 一拍都会重复 probe 上游并重复入库
+    （入库层有 uid 去重，但那等于每拍多打两次上游）。
+    """
+    try:
+        sess = wb_login.get_session(sid)
+    except wb_login.WbLoginError as e:
+        # 会话没了（15 分钟 TTL 到期 / 服务重启）：这属于**终态**，
+        # 继续轮询没有意义，让前端提示重新开始。
+        return {"done": False, "terminal": True,
+                "reason": str(getattr(e, "message", "") or "登录会话已失效，请重新开始")}
+
+    done_before = getattr(sess, "official_result", None)
+    if isinstance(done_before, dict) and done_before.get("done"):
+        return dict(done_before)
+
+    state = str(getattr(sess, "plugin_state", "") or "")
+    if not state:
+        return {"done": False, "terminal": True,
+                "reason": "这个会话不是官方登录会话，请重新开始"}
+
+    with _upstream_slot("official_poll"):
+        token = wb_login.fetch_credential_by_state(state)
+    if not token:
+        # 11217「login ing…」：正常待续（上游对无效 state 也回这个码，
+        # 所以只能靠会话 TTL 收尾，不能靠码判断）。
+        return {"done": False}
+
+    try:
+        credential, meta = wb_login.build_credential_from_token(token)
+        out = _store_verified_credential(credential, meta or {}, db)
+        out["invitation"] = wb_login.try_bind_invitation(sess, credential)
+    except HTTPException as exc:
+        # 上游给了 token 但过不了校验（伪造 / 已注销 / 账号异常）：
+        # 终态失败，不要继续轮询。
+        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+        return {"done": False, "terminal": True,
+                "reason": str(detail.get("message") or "凭证校验未通过")}
+    except wb_login.WbLoginError as exc:
+        return {"done": False, "terminal": True,
+                "reason": str(getattr(exc, "message", "") or "换取凭证失败")}
+
+    name = str((out.get("account") or {}).get("name") or out.get("uid") or "")
+    result = {"done": True, "masked": _mask_name(name)}
+    sess.official_result = result
+    _logger.info("wb_login: 官方接力入池成功 sid=%s uid=%s", sid[:8], out.get("uid"))
+    return result
+
+
+def _upstream_wait() -> float:
+    """上游名额的最长等待（秒）。0 = 立即 503（旧行为）。
+
+    为什么要等而不是立刻 503：名额被占满的典型原因是**别人也在正常注册**，
+    不是拥塞。立即回 503 会把「三秒后就能过」变成「点几十下都过不去」，
+    前端看起来就是入口死了。8 个名额、每个请求只占一次往返，等 5 秒足够
+    让绝大多数瞬时尖峰平顺过去；真堵死才 503。
+    """
+    try:
+        return max(0.0, min(30.0, float(getattr(settings, "JOIN_UPSTREAM_WAIT", 5))))
+    except (TypeError, ValueError):
+        return 5.0
+
+
 def _upstream_slot(reason: str):
-    """占用一个「上游登录请求」名额；满了抛 503（带 Retry-After）。"""
+    """占用一个「上游登录请求」名额；满了先有界等待，仍拿不到才 503。"""
     class _Ctx:
         def __enter__(self_inner):
-            if not wb_login.GATE.acquire():
+            if not wb_login.GATE.acquire(timeout=_upstream_wait()):
                 raise HTTPException(
                     status_code=503,
                     detail={"message": "当前登录人数较多，请稍后重试",
@@ -752,6 +891,12 @@ def join_verify(body: JoinIn, request: Request, db: Session = Depends(get_db)):
 
     with _session_slot(sess, "verify"), _upstream_slot("verify"):
         out = _verify_and_store(sess, body.sms_code, db)
+
+    if out.get("needs_choice"):
+        # 多账号：这次还没有入库，**不能**消耗邀请码次数。
+        return {"ok": True, "needs_account": True, "sid": body.sid,
+                "accounts": out.get("accounts") or [],
+                "message": "该手机号关联了多个账号，请选择要连接的账号"}
 
     # 真正入库成功后才消耗凭证次数（前面失败不浪费邀请码）。
     join_invite.consume_invite(db, invite)

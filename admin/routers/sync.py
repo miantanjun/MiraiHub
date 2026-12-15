@@ -60,6 +60,24 @@ _logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/sync", tags=["sync"])
 
+#: 上游把「个人版」写进企业字段的哨兵值（与 converter 同源）。
+_PERSONAL_ENTERPRISE_IDS = frozenset({"personal", "default", "none", "null", "0", "-"})
+
+
+def _normalize_enterprise_id(value: object) -> str:
+    """同步进来的企业 ID 归一：哨兵（"personal"）一律落成空串。
+
+    同步是**跨实例**写库，不做这一步的话，本地一个被哨兵污染的号会被原样
+    推到线上，线上也就跟着把个人号当企业版（积分口径、归属头全错）。
+    """
+    try:
+        from converter import normalize_enterprise_id as _shared
+        return _shared(value)
+    except Exception:                       # standalone 接收端
+        eid = str(value or "").strip()
+        return "" if eid.lower() in _PERSONAL_ENTERPRISE_IDS else eid
+
+
 _K_URL = "sync_remote_url"
 _K_SECRET = "sync_secret"
 #: 接收端见过的 nonce（JSON：{nonce: ts}），只保留重放窗口内的。
@@ -626,7 +644,7 @@ def _receive_apply(db: Session, raw: bytes, headers: dict):
             existing.auth_json = a["auth_json"]
             existing.name = clean_display_name(a.get("name")) or existing.name
             if "enterprise_id" in a:
-                existing.enterprise_id = a.get("enterprise_id") or ""
+                existing.enterprise_id = _normalize_enterprise_id(a.get("enterprise_id"))
             if "domain" in a:
                 existing.domain = a.get("domain") or ""
             if a.get("status") in ("active", "disabled"):
@@ -641,7 +659,7 @@ def _receive_apply(db: Session, raw: bytes, headers: dict):
                 platform=plat or "workbuddy",
                 name=clean_display_name(a.get("name")),
                 uid=uid,
-                enterprise_id=a.get("enterprise_id") or "",
+                enterprise_id=_normalize_enterprise_id(a.get("enterprise_id")),
                 domain=a.get("domain") or "",
                 status=(a.get("status") if a.get("status") in ("active", "disabled") else "active"),
                 auth_json=a["auth_json"],

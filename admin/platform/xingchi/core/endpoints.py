@@ -12,20 +12,39 @@
 1. **只支持 Responses**：`/v1/chat/completions` 已停用，返回 400
    `chat_completions_disabled`。所以对外 chat/messages 入口必须走
    astudio 同款协议桥转成 Responses，不能原样转发。
-2. **User-Agent 白名单**（2026-12-14 上游换规则，旧结论已失效）：
-   现在只认「最新交互式官方编程客户端」，UA 必须命中白名单前缀且版本达下限，
-   否则 403 `client_not_allowed`。实测矩阵：
+2. **User-Agent 白名单**：直连 curl / SDK 默认 UA 返回 403
+   `client_not_allowed`。**这个名单是会变的，别把实测结论当永久事实。**
 
-       codex_cli_rs/0.150.0   -> 200   Codex CLI；0.145 会回「版本过旧」
-       opencode/2.4.0         -> 200   需 >= 2.0（1.9.0 被拒）
-       DeepSeek-Harness/1.0   -> 200
-       ZCode/1.0、Cursor/*、Trae/1.0、pi/*、GitHubCopilotChat/* -> 200
-       WorkBuddy/1.11.2       -> 403   旧 UA 已被移出白名单（曾放行）
-       claude-code/1.0        -> 403   「不支持 Claude Code 跨协议调用」
-       codex-cli/0.150.0      -> 403   只认 `codex_cli_rs` 下划线形态
-
-   网关转发固定带上 `UPSTREAM_UA`。另注：部分模型连 `stream=false` 也会被拒
-   （403「本站仅支持流式交互编程」），所以尽量按流式调用。
+   2026-12-01 实测：`WorkBuddy/1.11.2` 放行、`Codex/1.0` 被拒。
+   2026-12-13 复测：上游把 `WorkBuddy` 明确列入**拒绝**名单
+   （原话「破坏缓存的客户端（Hermes、WorkBuddy、Minis、Qoder、伪装旧版）
+   及脚本直连暂不支持」），改用旧值会持续 403。当日逐 UA 实测：
+       `WorkBuddy/1.11.2`      -> 403
+       `Codex/26.1209.2433.0`  -> 403（Codex 也要「最新版」才放行）
+       `claude-code/1.0.0`     -> 200
+       `DeepSeek-Harness/1.0`  -> 200
+   2026-12-14 21:10 复测（第三次变更）：上游**再次收紧**，
+   `DeepSeek-Harness/1.0` 已被拒（`/v1/responses` 全部 403
+   `client_not_allowed`，线上 26 次连续失败；而 `/v1/models` 仍 200 ——
+   两个端点白名单不同步，**不能只测 /v1/models 就以为 UA 没问题**）。
+   上游原话（完整）：
+     「本站 OpenAI 模型仅支持最新交互式官方编程客户端使用（Codex
+      Desktop/TUI/VSCode、Codex CLI >=0.150、OpenCode >=2.0、
+      DeepSeek Harness、ZCode、pi/omp、Cursor、Kilo/Cline/Roo、Trae、
+      GitHub Copilot、Grok CLI）。不支持 Claude Code 跨协议调用、旧版
+      Codex CLI (<0.150)、旧版 OpenCode (<2.0，请升级至 2.4+)、无头批处理
+      （codex exec / Batch / SDK）及破坏缓存的客户端」
+   当日逐 UA 实测（打 `/v1/responses`）：
+       `DeepSeek-Harness/1.0`  -> 403
+       `claude-code/1.0.0`     -> 403
+       `codex_cli_rs/0.150.0`  -> 403（恰好卡在下限，说明 >=0.150 也不是都行）
+       `codex_cli_rs`          -> 403（必须带版本号）
+       `codex_cli_rs/0.177.4`  -> 通过白名单（返回 503/400 是上游自身故障）
+   现在默认取 `codex_cli_rs/0.177.4`（= 本机 Codex CLI 真实版本，白名单
+   明确列出的官方客户端），并允许用环境变量 `XINGCHI_UPSTREAM_UA` 覆盖
+   —— 名单还会再变，改配置即可，不必改代码。
+   ⚠️ 以后复查：**必须用 `/v1/responses` 测**，且要带真实请求体；
+   `/v1/models` 的 200 不能作为「UA 可用」的证据。
 
 ## 凭证
 
@@ -51,58 +70,24 @@ MODEL_GATEWAY_BASE = "https://api.xingchiapi.com/v1"
 RESPONSES_PATH = "/responses"
 MODEL_MANAGER_URL = "https://api.xingchiapi.com/v1/models"
 
-#: ⚠️ 星驰按 UA 白名单放行，网关转发必须带这个 UA（见文件头说明）。
+#: ⚠️ 星驰按 UA 白名单放行，网关转发必须带一个**名单内**的 UA（见文件头说明）。
 #:
-#: 2026-12-14 起必须是「最新交互式官方编程客户端」的形态；`WorkBuddy/1.11.2`
-#: 已从上白名单移除（实测 403）。`codex_cli_rs/<版本>` 是 Codex CLI 的真实 UA，
-#: 版本下限 0.150 —— 低于它上游会明确回「Codex CLI 版本过旧」。改小之前先实测。
-#:
-#: **这个名单是易变策略，不要写死**：上游 12-13 才刚改过一次（把 WorkBuddy 拉黑）。
-#:
-#: ⚠️⚠️⚠️ 2026-12-14 20:44 又改了一次，而且改法是「按 UA 字符串逐个放行」：
-#: 同一把 key、同一份 body，`codex_cli_rs/0.150.0`（几十分钟前还是 200）
-#: 突然 403 `client_not_allowed`，而 0.152 / 0.155 / 0.170 / 0.180 仍然 200；
-#: `DeepSeek-Harness/1.0` 403、`1.1` 200。**版本号不是单调的**（0.160 当天也被拒），
-#: 所以「升到最新版」并不可靠，只能给一组候选、撞 403 就换。
-#:
-#: `XINGCHI_UPSTREAM_UA` 支持逗号分隔的列表，第一个是首选；
-#: 客户端撞 403 时会自动轮转到下一个并在进程内粘住（见 `core/client.py`
-#: 的 `rotate_ua()`），不必重启。
-ENV_UPSTREAM_UA = "XINGCHI_UPSTREAM_UA"
-
-#: 候选池（默认值）。顺序即优先级；上游再抽换时首选就可能失效，
-#: 客户端会自动试到能过的那一个。
-DEFAULT_UA_POOL = (
-    "codex_cli_rs/0.180.0",
-    "codex_cli_rs/0.170.0",
-    "codex_cli_rs/0.155.0",
-    "codex_cli_rs/0.152.0",
-    "DeepSeek-Harness/1.1",
-    "opencode/2.4.1",
+#: 2026-12-13：旧值 `WorkBuddy/1.11.2` 已被上游明确拒绝（403
+#: `client_not_allowed`），改为白名单内的 `DeepSeek-Harness/1.0`。
+#: 2026-12-14：`DeepSeek-Harness/1.0` **也被拒了**，改为最新版 Codex CLI 的
+#: 真实 UA `codex_cli_rs/0.177.4`（实测唯一通过白名单的值）。
+#: 用环境变量 `XINGCHI_UPSTREAM_UA` 可覆盖：上游再调名单时改 `.env`
+#: 重启即可，不用动代码（当时逐 UA 实测的可用值见文件头）。
+UPSTREAM_UA = (
+    str(os.environ.get("XINGCHI_UPSTREAM_UA") or "").strip()
+    or "codex_cli_rs/0.177.4"
 )
 
-
-def _ua_pool() -> tuple[str, ...]:
-    """解析 `XINGCHI_UPSTREAM_UA`：逗号分隔则成池，单个值就是只留一个。"""
-    raw = str(os.environ.get(ENV_UPSTREAM_UA) or "").strip()
-    items = tuple(part.strip() for part in raw.split(",") if part.strip())
-    return items or DEFAULT_UA_POOL
-
-
-UPSTREAM_UA_POOL = _ua_pool()
-#: 首选 UA（兼容旧调用点）。
-UPSTREAM_UA = UPSTREAM_UA_POOL[0]
-
-#: 启动时兜底模型目录（2026-12-14 实测快照）。实时目录覆盖。
-#:
-#: 2026-12-14 上游下架了整条 `-sol` 线：`gpt-6.1-sol` / `gpt-6.2-sol` 实测 400
-#: `Upstream request failed`，`gpt-5.6-sol` 404；`-astra` 线里也只剩
-#: `gpt-6.3-astra` 可用（`gpt-6.2-astra` / `gpt-6-astra` 均 400）。
-#: 目录里的 66 个条目有相当一部分是滞后的死模型，别照着目录判可用性。
+#: 启动时兜底模型目录（2026-12-01 实测快照）。实时目录覆盖。
 BOOTSTRAP_MODELS = [
-    {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra",
-     "context_window": 600000, "max_output_tokens": 128000,
-     "input_modalities": ["text", "image"], "free": False},
+    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol",
+     "context_window": 262144, "max_output_tokens": 32768,
+     "input_modalities": ["text"], "free": False},
 ]
 
 #: 目录接口滞后时补位的模型。

@@ -1372,6 +1372,13 @@ def pull_models(realm: str = "", _: bool = Depends(require_admin),
     result["_registered"] = registered
     # 清掉历史遗留的会员模型
     result["_purged_paid"] = purge_paid_models(db)
+    # 分组刚落库：让 SOLO 判定那边的缓存失效，新模型立刻按新分组走对通道。
+    try:
+        from admin.platform.trae.core import solo as trae_solo
+
+        trae_solo.forget_stored()
+    except Exception:  # noqa: BLE001 - 清缓存失败不该让同步失败
+        pass
     return result
 
 
@@ -1431,6 +1438,10 @@ def register_models(db: Session, realm: str, rows) -> int:
             # 落库是为了让模型配置面板能标出「需会员」，不必每次回读 vscdb。
             "free": bool(row.get("free", True)),
             "identity_list": row.get("identity_list") or [],
+            # 目录分组：决定这个模型走 `llm_raw_chat` 还是 SOLO 通道。
+            # 落库后，模型配置页/排障时不用再回读客户端库；也必须落库，
+            # 否则新模型（只进 `solo_agent` 的那种）在网关侧没有通道依据。
+            "groups": [str(g) for g in (row.get("groups") or ()) if g],
         })
         config.upstream_metadata = json.dumps(metadata, ensure_ascii=False)
     db.commit()

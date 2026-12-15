@@ -365,7 +365,14 @@ def _account_monitor(db: Session, scope_ids=None, platform: str = "") -> dict:
             state, label = "breaker", "熔断中"
         elif cool_until and cool_until > now:
             state, label = "cooling", cool_kind or "冷却中"
-        elif (balance or 0) <= 0:
+        # ⚠️ 只有**明确的 0** 才算额度耗尽。
+        # `balance_remain` 是 Integer，负数（-1）是「余额未知」的哨兵值 ——
+        # 星驰这类没有余额接口的平台恒填 UNKNOWN_BALANCE=-1
+        # （见 xingchi/services/accounts.py:31）。原来写 `(balance or 0) <= 0`
+        # 会把它当 0：2026-12-07 实测星驰 4 个真实余额 1141 的号被标成
+        # 「额度耗尽」，概览红了一片，而它们一直在正常出流量。
+        # `None` 同理视为未知，不判耗尽。
+        elif balance is not None and balance == 0:
             state, label = "no_balance", "额度耗尽"
         else:
             state, label = "active", "活跃"
@@ -537,16 +544,20 @@ def overview(days: int = Query(default=1, ge=1, le=30),
         return payload
 
     # ---- 额度（只算 active）----
+    # `balance_remain < 0` 是「余额未知」的哨兵值（星驰等无余额接口的平台填 -1），
+    # 直接 SUM 会把它当真实负数减掉，把汇总余额压低。这里只累计 >= 0 的部分。
+    known_remain = case((Account.balance_remain >= 0, Account.balance_remain), else_=0)
+    known_total = case((Account.balance_total >= 0, Account.balance_total), else_=0)
     acc_query = db.query(
         func.count(Account.id),
-        func.coalesce(func.sum(Account.balance_remain), 0),
-        func.coalesce(func.sum(Account.balance_total), 0),
+        func.coalesce(func.sum(known_remain), 0),
+        func.coalesce(func.sum(known_total), 0),
     ).filter(Account.status == "active")
     acc_query = platform_scope.filter_accounts(acc_query, db, platform, realm)
     total_accounts, balance_remain, balance_total = acc_query.one()
 
     # 已禁用账号那部分余额：透明展示，但不计入「可用」
-    disabled_query = db.query(func.coalesce(func.sum(Account.balance_remain), 0)).filter(
+    disabled_query = db.query(func.coalesce(func.sum(known_remain), 0)).filter(
         Account.status != "active")
     disabled_query = platform_scope.filter_accounts(disabled_query, db, platform, realm)
     disabled_balance = int(disabled_query.scalar() or 0)

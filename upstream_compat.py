@@ -897,6 +897,99 @@ def sanitize_messages(obj: dict) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 7b. 工具定义净化（WorkDaddy 补丁 WD-004，对齐 Go v1.11.2 的 sanitizeTools）
+# ---------------------------------------------------------------------------
+
+#: tools 子树的递归深度上限。真实 JSON Schema 嵌套远小于此；设上限只为防御
+#: 异常/自引用结构导致的无限递归（与 Go 侧 `sanitizeMaxDepth` 同值）。
+SANITIZE_MAX_DEPTH = 32
+
+
+def sanitize_json_strings(node, depth=0) -> bool:
+    """递归净化 JSON 树里的全部字符串**值**（键名绝不动）。返回是否有改动。
+
+    **为什么必须递归到深处**：渠道指纹不只在 `description` 顶层，还会藏在
+    JSON Schema 的 `properties.*.description`、`enum`、`examples` 里。旧实现
+    只洗 `function.description` 一层，带 `example_agent_instructions` 类工具的
+    请求照样被上游 400（Go 侧实测：补这层之前 400 率 88.4%，补完降到 4.3%）。
+
+    **键名为什么一个字符都不能改**：`properties` / `required` / `type` 是协议
+    结构，改了就成坏 schema，上游直接 400。所以这里只碰 value，不碰 key。
+    """
+    if depth > SANITIZE_MAX_DEPTH:
+        return False
+    changed = False
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, str):
+                if not v:
+                    continue
+                new = sanitize_text(v)
+                if new != v:
+                    node[k] = new
+                    changed = True
+                continue
+            if sanitize_json_strings(v, depth + 1):
+                changed = True
+        return changed
+    if isinstance(node, list):
+        for i, v in enumerate(node):
+            if isinstance(v, str):
+                if not v:
+                    continue
+                new = sanitize_text(v)
+                if new != v:
+                    node[i] = new
+                    changed = True
+                continue
+            if sanitize_json_strings(v, depth + 1):
+                changed = True
+        return changed
+    return False
+
+
+def _sanitize_description(container: dict) -> bool:
+    """净化容器上的 `description` 字符串字段。"""
+    s = container.get("description")
+    if not isinstance(s, str) or not s:
+        return False
+    new = sanitize_text(s)
+    if new != s:
+        container["description"] = new
+        return True
+    return False
+
+
+def sanitize_tools(tools) -> int:
+    """净化 tools 定义，返回命中的字段处数。
+
+    三种形态全都要覆盖 —— 客户端不保证走 OpenAI 标准形态：
+      · OpenAI 现行：`tools[].function.{description, parameters}`
+      · Anthropic：`tools[].{description, input_schema}`
+      · 旧版 OpenAI functions / 扁平：`tools[].{description, parameters}`
+    """
+    if not isinstance(tools, list):
+        return 0
+    n = 0
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function")
+        if isinstance(fn, dict):
+            if _sanitize_description(fn):
+                n += 1
+            if sanitize_json_strings(fn.get("parameters")):
+                n += 1
+        if _sanitize_description(tool):
+            n += 1
+        if sanitize_json_strings(tool.get("input_schema")):
+            n += 1
+        if sanitize_json_strings(tool.get("parameters")):
+            n += 1
+    return n
+
+
+# ---------------------------------------------------------------------------
 # 8. 截断工具调用剔除
 # ---------------------------------------------------------------------------
 

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import urllib.error
 import urllib.request
 
@@ -59,22 +60,120 @@ _SOLO_ALIASES = {
 }
 
 
-def is_solo_model(model: str) -> bool:
+def is_solo_model(model: str, realm: str = "") -> bool:
     """这个模型是否该走 SOLO 通道。
 
-    判据：`llm_raw_chat` 对它回 4023，而 SOLO 通道能通。
-    实测名单见模块 docstring；新增模型时往 `_SOLO_ALIASES` 或
-    `SOLO_ONLY_PREFIXES` 里加。
+    两个判据取**或**，谁说是就走 SOLO：
+
+      1. **目录分组**（用来接新模型）：客户端 `state.vscdb` 里该模型只在
+         `solo_agent` 这类分组、不在 `chat_v3`，说明老端点不认它。
+         上游上新模型只改自己的目录、不改我们的代码 —— 靠这一条，
+         `Kuka-T` 这种「上线时只进 solo_agent」的新模型自动走对通道。
+      2. `_SOLO_ALIASES` / `SOLO_ONLY`（实测兜底）：名单里的模型老端点
+         实测回 4023。
+
+    **两条为什么是「或」而不是「目录优先」**：目录分组是上游自己声明的
+    能力，可能比实测结论更乐观（例如 `kimi-k3` 目录里有 `chat_v3`，
+    但实测老端点对它回 4023）。让名单能否决目录，会把已经调通的模型
+    打回 4023；让目录能否决名单，才是「新模型自动接上、老模型不回归」。
+    所以：**目录只允许把模型加进 SOLO，不允许把它移出去**。
+
+    只认第 2 条的后果（改之前）：新模型不在名单里 -> 打去 `llm_raw_chat`
+    -> 上游回 4023「模型不存在」-> 被记成 model_block 负缓存 -> 面板上
+    表现就是「同步不到 / 同步了也调不通」。
     """
     text = str(model or "").strip()
     if not text:
         return False
     if text in _SOLO_ALIASES or text.lower() in _SOLO_ALIASES:
         return True
-    return text.lower() in SOLO_ONLY
+    if text.lower() in SOLO_ONLY:
+        return True
+    return solo_hint(model, realm) is True
+
+
+def solo_hint(model: str, realm: str = "") -> bool | None:
+    """从**目录**判断通道归属；目录里没有这个模型时返回 `None`（未知）。
+
+    `None` 与 `False` 必须分开：目录缺失（本机没装客户端 / 还没同步过）
+    时不能断言「它走老端点」，那会把新模型又打回 4023。
+    """
+    try:
+        from admin.platform.trae.core import catalog as trae_catalog
+    except Exception:  # noqa: BLE001 - 目录不可用就交给兜底名单
+        return None
+    hit = None
+    try:
+        hit = trae_catalog.entry(model, realm or None)
+    except Exception:  # noqa: BLE001
+        hit = None
+    groups = (hit or {}).get("groups")
+    if groups:
+        return trae_catalog.is_solo_groups(groups)
+    # 内存目录里没有分组（进程刚重启、还没 `pull`）时，回落到落库的 metadata：
+    # 模型配置里的 `groups` 是 `pull_models` 从客户端目录抄过来的，同样可信。
+    # 少了这一步，重启后的第一个请求就会把新模型误判成老端点模型 -> 4023。
+    return trae_catalog.is_solo_groups(stored_groups(model, realm))
+
+
+#: `stored_groups` 的一次性缓存：热路径上每次请求都查库会把选号拖慢。
+#: 键是 `(realm, model.lower())`，`pull_models` 落库后由 `forget_stored` 清空。
+_stored_cache: dict[tuple[str, str], list] = {}
+_stored_lock = threading.Lock()
+
+
+def forget_stored() -> None:
+    """清掉落库分组的缓存（`pull_models` 写完库后调用）。"""
+    with _stored_lock:
+        _stored_cache.clear()
+
+
+def stored_groups(model: str, realm: str = "") -> list:
+    """从 `model_configs.upstream_metadata.groups` 取分组（查不到返回空表）。"""
+    text = str(model or "").strip()
+    if not text:
+        return []
+    key = (str(realm or ""), text.lower())
+    with _stored_lock:
+        if key in _stored_cache:
+            return _stored_cache[key]
+    groups: list = []
+    try:
+        import json
+
+        from sqlalchemy import func
+
+        from admin.db import SessionLocal
+        from admin.models import ModelConfig
+
+        wanted = [text.lower()]
+        if realm:
+            wanted.append("%s:%s" % (text.lower(), realm))
+        with SessionLocal() as db:
+            rows = (db.query(ModelConfig)
+                    .filter(ModelConfig.platform == "trae")
+                    .filter(func.lower(ModelConfig.model_id).in_(wanted))
+                    .all())
+            for row in rows:
+                try:
+                    meta = json.loads(row.upstream_metadata or "{}")
+                except ValueError:
+                    continue
+                if isinstance(meta, dict) and meta.get("groups"):
+                    groups = [str(g) for g in meta["groups"] if g]
+                    break
+    except Exception:  # noqa: BLE001 - 查库失败就当成「未知」
+        groups = []
+    with _stored_lock:
+        _stored_cache[key] = groups
+    return groups
 
 
 #: 只在 SOLO 通道可用的模型（v1 会回 4023）
+#:
+#: **这只是兜底名单**，不是唯一来源：运行时先看目录分组（见 `is_solo_model`），
+#: 这里只覆盖「客户端目录里没有 / 读不到」的情况。新增模型时不必急着加进来 ——
+#: 目录里有分组就够了；加进来是为了在目录缺失时也不出错。
 SOLO_ONLY = {
     "deepseek-v4.1-flash",
     "glm-5.3-flash",

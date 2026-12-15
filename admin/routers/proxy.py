@@ -40,6 +40,7 @@ from upstream_compat import (
     normalize_harness_body,
     sanitize_messages,
     sanitize_text,
+    sanitize_tools,
 )
 
 HTTP_LIMITS = backend.HTTP_LIMITS
@@ -87,6 +88,11 @@ def _stream_timeout() -> httpx.Timeout:
     )
 
 _logger = logging.getLogger("proxy")
+
+# ⚠️ 注意本文件的日志器名字是 `"proxy"`，**不在 `admin` 树里**，而
+# `admin/server.py:_ensure_admin_logging()` 只给 `admin` 挂了 handler
+# ⇒ 用 `_logger.info` 打出来的 INFO 会被静默丢弃（踩过一次，白排查半小时）。
+# 本文件要打诊断日志时，请改用 `logging.getLogger("admin.<子模块>")`。
 
 
 def _exc_text(e: BaseException) -> str:
@@ -217,15 +223,12 @@ def _strip_channel_fingerprints(chat_body: dict) -> int:
     """
     try:
         n = sanitize_messages(chat_body)
-        tools = chat_body.get("tools")
-        if isinstance(tools, list):
-            for tool in tools:
-                fn = tool.get("function") if isinstance(tool, dict) else None
-                if isinstance(fn, dict) and isinstance(fn.get("description"), str):
-                    new = sanitize_text(fn["description"])
-                    if new != fn["description"]:
-                        fn["description"] = new
-                        n += 1
+        # WorkDaddy 补丁 WD-004：tools 定义要做**整树**净化，不能只洗
+        # `function.description` 一层。指纹还会藏在 JSON Schema 的
+        # `properties.*.description` / `enum` / `examples` 里，而 schema 是客户端
+        # 给我的，随时可能出现新藏法。所以统一交给 upstream_compat.sanitize_tools
+        # （递归到底、键名不动、深度上限 32），与 Go v1.11.2 同口径。
+        n += sanitize_tools(chat_body.get("tools"))
         return n
     except Exception as e:
         _logger.warning("[fingerprint] 净化失败，按原样发送：%s", e)
@@ -310,8 +313,16 @@ def _upstream_extra_headers(request: Request, purpose: str = "conversation",
     headers.update(identity.trace_headers(conversation, turn))
     # 设备号：**这个账号自己的** qimei36（见 core/qimei.py）。
     # 共用一串 = 全池绑在同一台机器上，一个号出事其余连坐；所以由 uid 派生。
-    headers.update(identity.device_headers(
-        uid=getattr(account, "uid", "") or ""))
+    # 设备号：**这个账号自己的** qimei36（见 core/qimei.py）。
+    # 共用一串 = 全池绑在同一台机器上，一个号出事其余连坐；所以由 uid 派生。
+    # ⚠️ 实测：本函数的所有调用点（:3233/:3802/:3984/:4297/:4482）都**不传
+    # `account`**，所以这里拿到的是空 uid ⇒ `device_headers()` 返回 `{}`，
+    # 这一段实际是死代码。真正的设备头由 `CredentialManager.get_headers()`
+    # （converter.py:506）用库里的 uid 补上，然后在 httpx 发包前由
+    # `admin/upstream_http.py:_device_wire_probe` 观测到。
+    # 保留本段是因为上游的意图是对的，将来若把 account 传进来即可生效。
+    _dev = identity.device_headers(uid=getattr(account, "uid", "") or "")
+    headers.update(_dev)
     # Keep the id we actually sent: upstream echoes it as the credit-usage
     # record's requestId, which is how a local log row is matched to a billing
     # line. This also proves in the diagnostic that we no longer let upstream
@@ -752,6 +763,11 @@ _CHAT_SEQ = itertools.count(1)
 
 def _log_chat_row(ttfb_ms, latency_ms, model, mode, uid, status, toks, error_kind=""):
     """向 stdout 打印一行表格日志，便于排查慢请求与风控。"""
+    # WorkDaddy 补丁 WD-006b：饱和对客户端是 429，不是 503。
+    # 各失败出口历史上统一传 503（省事），这里按 error_kind 校正一次，
+    # 否则日志口径与真实 HTTP 状态不符 —— 排障时会被带偏。
+    if error_kind == 'pool_saturated':
+        status = 429
     # This status is the gateway result, distinct from received HTTP headers.
     request_metrics.mark_gateway_result(status)
     request_metrics.mark_upstream_error(error_kind or 'unknown', status if error_kind == 'success' else None)
@@ -974,6 +990,17 @@ def _looks_like_inband_error(body: str) -> bool:
             err = obj["error"]
             if err not in (None, "", {}, []):
                 return True
+        # WorkDaddy 补丁 WD-005：带内错误信封 {"error_code","error_msg"}。
+        # 上游这类帧是 HTTP 200 + 无 choices，此前两个分支都识别不到 ⇒ 被判成
+        # 正常帧 ⇒ 客户端拿空壳、无限重试。只认带 error 前缀的键（裸 code/msg
+        # 在成功回执里也常见），并排除成功码 0/200。
+        if "choices" not in obj:
+            for k in ("error_code", "errorCode"):
+                v = obj.get(k)
+                if isinstance(v, bool) or not isinstance(v, (str, int)):
+                    continue
+                if str(v).strip() not in ("", "0", "200"):
+                    return True
         # JSON-RPC 负 code（-32603 等）；正数是业务码，不算
         c = obj.get("code")
         # Business failures can be returned as HTTP 200 JSON/SSE envelopes.
@@ -1041,27 +1068,27 @@ def _sse_has_error_event(body: str) -> bool:
     """SSE 里是否出现 ``event: error`` 行（与 data 信封独立的一种信号）。"""
     for line in body.splitlines():
         s = line.strip()
-        if s.startswith("event:") and "error" in s.lower():
+        if s.startswith("event:") and s[6:].strip().lower() == "error":
             return True
     return False
-
-
-#: 匹配**非空**的 finish_reason 值。
-#: 只认带引号的值：流式分片里 ``"finish_reason": null`` 是常态，
-#: 用这个正则天然把它排除（null 不带引号）。
-_FINISH_REASON_RE = re.compile(r'"finish_reason"\s*:\s*"([^"]*)"')
 
 
 def _sse_has_finish_reason(body: str) -> bool:
     """SSE 里是否出现过**非空** finish_reason（流式协议的正常收尾标志）。"""
-    for m in _FINISH_REASON_RE.finditer(body or ""):
-        if (m.group(1) or "").strip():
-            return True
+    for obj in _iter_json_objects(body or ""):
+        choices = obj.get("choices")
+        if not isinstance(choices, list):
+            continue
+        for choice in choices:
+            if isinstance(choice, dict):
+                reason = choice.get("finish_reason")
+                if isinstance(reason, str) and reason.strip():
+                    return True
     return False
 
 
 def _sse_is_truncated(body: str) -> bool:
-    """流是否**被截断**：有内容，却没有任何终止标志。
+    """流是否**被截断**：有内容，却没有有效的末尾终止标志。
 
     OpenAI 流式协议要求以 ``finish_reason`` 收尾（实践中还会补一个
     ``data: [DONE]``）。上游偶尔会直接断掉连接，两者都没有 ——
@@ -1074,7 +1101,27 @@ def _sse_is_truncated(body: str) -> bool:
     """
     if not body:
         return False
-    return not _sse_has_finish_reason(body) and "[DONE]" not in body
+    if body.lstrip().startswith("{"):
+        return not _sse_has_finish_reason(body)
+    terminal = False
+    data = []
+    for line in (body + "\n\n").splitlines():
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+        elif not line and data:
+            payload = "\n".join(data)
+            data = []
+            if payload.strip() == "[DONE]":
+                terminal = True
+                continue
+            for obj in _iter_json_objects(payload):
+                event = "data: " + json.dumps(obj)
+                # 终止标志之后的正文需要新的收尾，不能沿用先前的标志。
+                if _sse_has_content(event):
+                    terminal = False
+                if _sse_has_finish_reason(event):
+                    terminal = True
+    return not terminal
 
 
 def _sse_terminal_stub(model: str) -> str:
@@ -1168,6 +1215,10 @@ _EXHAUSTION_HINTS = {
     "upstream_auth_anomaly": "上游认证接口异常，未判定为账号失效",
     "transport": "与上游的网络连接异常",
     "no_account": "号池里没有可用账号（余额或状态均不满足）",
+    # WorkDaddy 补丁 WD-006：与 `no_account` 必须分成两条 —— 前者是「号都在，
+    # 只是并发名额占满」，客户端等一两秒重试即可；后者是「真的没号」，
+    # 人不去处理就永远好不了。混成一条会把运维引向错误的排查方向。
+    "pool_saturated": "号池账号都健康，但并发名额已满（在途请求占满），稍后重试即可",
 }
 
 
@@ -1301,6 +1352,10 @@ def _classify_error(status: int, body: str) -> str:
 
     # 5. 余额/额度不足（恢复时间以上游为准）—— 必须在通用限流之前
     if status == 402 and not code:
+        # 明确的余额/额度证据优先，避免仅凭 402 误记会话失效。
+        if ("insufficient balance" in body_l
+                or any(m.lower() in body_l for m in _HARD_CREDIT_MARKERS)):
+            return "hard_credit"
         # A bare HTTP status is not a business quota code. The current official
         # UI maps 402 to rejected credentials; explicit 140xx codes above win.
         return 'session_dead'
@@ -1326,9 +1381,16 @@ def _classify_error(status: int, body: str) -> str:
     # 408 请求超时 / 425 Too Early：瞬时，换号重试即可，绝不能算客户端错误。
     if status in (408, 425):
         return "server"
-    # 401 上游鉴权失效：通常是该账号 token 过期/被吊销。
-    # 换号能立刻恢复服务，因此归入可重试，而不是把 401 透传给客户端。
+    # 明确的会话失效已在前面识别，其余 401 与 403 使用相同的信封口径。
     if status == 401:
+        # ⚠️⚠️ 只有**带 JSON 信封**的 401 才是账号凭据问题。openresty / APISIX
+        #    在源站不可用时回的是 HTML 401（body 里没有信封）—— 那是上游边缘
+        #    故障，判 session_dead 会把整池号逐个记成失效、试完整池再回 503
+        #    （WD-005 口径：**没有 JSON 信封的 401/403 不算凭证问题**）。
+        #    带信封的 401（如 12153 invalid_grant）已在上面按 code 命中。
+        head = (body or "").lstrip()[:512].lower()
+        if head.startswith("<") or "<html" in head or (head and not head.startswith("{")):
+            return "waf"
         return "session_dead"
     if status == 403:
         if code:
@@ -1837,7 +1899,16 @@ def _error_reset_at(headers, body: str) -> datetime | None:
                                      daily=_json_code(body) in _MODEL_RATE_CODES)
 
 
-_ACCOUNT_AUTH_LOCKS = tuple(threading.Lock() for _ in range(64))
+# 按账号分片的刷新互斥，全仓共用 `admin.auth_locks` 里那一份。
+#
+# 原来这里是 proxy 私有的 64 把锁，而保活走的是 `maintenance._batch_lock` ——
+# 两套锁**不互斥**：同一个号可以同时被「一个对话请求」和「22:00 的保活」
+# 各拿旧 refreshToken 去刷。上游对 RT 反重放，后到的那次撞 12153，
+# 整条 RT 链作废，号恒 401（linguo2625469 fork PR #217 实测结论）。
+# 统一成一把按 uid 分片的锁之后，这类自伤式掉号就没有了。
+from admin import auth_locks as _auth_locks  # noqa: E402
+
+_ACCOUNT_AUTH_LOCKS = _auth_locks._LOCKS
 
 # A model-route 401 is only an account failure after the authenticated balance
 # and profile routes reject the same credential.  Cache the short probe result
@@ -1973,7 +2044,9 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
             return sess
         # CredentialManager's lock belongs to one instance. Concurrent requests
         # create separate instances, so serialize refreshes for this identity.
-        lock = _ACCOUNT_AUTH_LOCKS[hash(acc.uid or acc.id) % len(_ACCOUNT_AUTH_LOCKS)]
+        # 锁的键**必须用 uid**：`maintenance`/`relogin` 那边拿到的是 uid，
+        # 这里如果按自增 id 分片，同一个号会被分到两把锁，等于没锁。
+        lock = _ACCOUNT_AUTH_LOCKS[_auth_locks._key(acc.uid or "", acc.id)]
         with lock:
             # A separate transaction sees credentials saved by a request which
             # finished refreshing while this request waited for the lock.
@@ -2098,16 +2171,25 @@ async def _prepare_stream_response(source, anthropic=False):
     if error is not None or not first:
         await source.aclose()
         error = error if isinstance(error, dict) else {"message": str(error or "上游未返回有效响应")}
+        # 补丁 WD-006：`pool_saturated` 表示「号都在，只是并发名额满了」，语义
+        # 是**临时排队**，必须走 429 + Retry-After。此前这里一律 503，客户端会
+        # 当成服务不可用（放弃 / 换网关），而它其实等两秒就好。
+        saturated = error.get("code") == "pool_saturated"
         code = error.get('http_status') if error.get('source') == 'gateway' else error.get("code")
         status = code if isinstance(code, int) and 400 <= code <= 599 else 503
+        if saturated:
+            status = 429
         retryable = status in (429, 502, 503, 504)
-        kind = ("overloaded_error" if retryable else "invalid_request_error") if anthropic else ("server_error" if retryable else "invalid_request_error")
+        kind = ("overloaded_error" if retryable else "invalid_request_error") if anthropic else (
+            "rate_limit_error" if saturated else ("server_error" if retryable else "invalid_request_error"))
         payload = {"error": error if error.get('source') == 'gateway' else {
-            **error, "type": kind, "code": "service_unavailable" if retryable else code}}
+            **error, "type": kind,
+            "code": "pool_saturated" if saturated else ("service_unavailable" if retryable else code)}}
         if anthropic:
             payload["type"] = "error"
+        retry_after = error.get("retry_after") if saturated else None
         return JSONResponse(status_code=status, content=payload,
-                            headers={"Retry-After": "3"} if retryable else {})
+                            headers={"Retry-After": str(retry_after or 3)} if retryable else {})
 
     async def remaining():
         try:
@@ -2120,12 +2202,22 @@ async def _prepare_stream_response(source, anthropic=False):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-async def _select_account_with_wait(db, **kwargs):
+async def _select_account_with_wait(db, *, sat_box=None, **kwargs):
+    """选号；池子忙时在公平队列里等，等到超时为止。
+
+    `sat_box`（WorkDaddy 补丁 WD-006，对齐 Go v1.11.2 的 `satSkipped`）：
+    传入一个 dict 时，会把「最后一次尝试是不是**有号但用不了**」写进
+    `sat_box['hit']`。为什么要单独带出来 —— `current_queue().run()` 在
+    `attempt()` 返回 `(None, True)` 时会一直排队到超时再返回 None，此时调用方
+    只看到「拿不到号」，于是把「并发排队」误报成「账号全部不可用」（503
+    no_account）。两者对客户端的意义完全相反：前者等 2 秒重试就好
+    （429 + Retry-After），后者得有人去看 /status。
+    """
     from admin.capacity_queue import current_queue
     started = time.monotonic()
     timeout = max(0, getattr(settings, 'GATEWAY_QUEUE_TIMEOUT', 90))
 
-    def attempt():
+    def _attempt_impl():
         leased = None
         try:
             if POOL.waf.active():
@@ -2181,6 +2273,14 @@ async def _select_account_with_wait(db, **kwargs):
                 if leased is not None:
                     POOL.release(leased)
                 raise
+
+    def attempt():
+        # 只记录**最后一次**尝试：`run()` 超时返回 None 时，最后一次
+        # `(None, True)` 才说明是「池子忙」，中途出现过不算数。
+        account, retry = _attempt_impl()
+        if sat_box is not None:
+            sat_box['hit'] = account is None and bool(retry)
+        return account, retry
 
     def cancelled(result):
         if result and result[0] is not None:
@@ -2363,6 +2463,15 @@ def _looks_login_dead(acc: Account, now: datetime) -> bool:
     # 把候选全部排掉（那会让选号直接返回 None，比漏过一个坏号更严重）。
     if (getattr(acc, "status", "active") or "active") != "active":
         return True                      # 已禁用/停用，本就不该被选
+    # `renew_dead`：续签能力已被上游吊销，但 access token 实测**仍可用** ——
+    # 这类号必须继续参与选号，否则等于把还能出流量的号提前踢出池子。
+    #
+    # 写成显式状态而不是依赖 `last_err_msg` 的措辞：文案随时会改，状态不会。
+    # 这条门控很脆——`_LOGIN_DEAD_MARKERS` 里有「需重新登录」，而 renew_dead
+    # 的文案是「请尽快重新登录」，一旦有人顺手改成「需重新登录」，
+    # 整批还能出流量的号会立刻从选号里消失，且线上只表现为「可用账号变少」。
+    if (getattr(acc, "cool_kind", "") or "") == "renew_dead":
+        return False
     last_err_at = getattr(acc, 'last_err_at', None)
     # 没有 last_err_at 就没有**带时间戳的失效证据**。所有写入 session_dead
     # 结论的路径（对话策略 / 保活 / 复核）都会同时写 last_err_at；它为空
@@ -3205,11 +3314,15 @@ async def chat_completions(
                             break
                         if not retry_budget.available():
                             break
-                        acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
+                        sat_box = {}
+                        acc_i = await _select_account_with_wait(db2, sat_box=sat_box, exclude_ids=tried_ids, min_balance=1,
                                                 model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                         if not acc_i:
+                            # 补丁 WD-006：池子忙（排队等到超时）≠ 真没号。
+                            if sat_box.get('hit') and not last_err_kind:
+                                last_err_kind = "pool_saturated"
                             break
                         tried_accounts += 1
                         # The fair selector already owns this account lease.
@@ -3619,7 +3732,14 @@ async def chat_completions(
                           reasoning_effort=_reasoning_effort(payload), client_ip=_client_ip(request), use_case="chat-completion", seq=seq, latency_ms=latency_ms,
                           error_kind=err_kind)
             err_msg = _exhaustion_message(err_kind, last_err_msg, tried_accounts, tried_models_n, last_err_status)
-            err_obj = {"error": {"message": err_msg, "type": "server_error", "code": "service_unavailable",
+            # 补丁 WD-006：饱和是「临时排队」，不是「服务坏了」。SSE 已经开流时
+            # 改不了 HTTP 状态码，但错误帧里的 `code` 与 `retry_after` 足以让
+            # SDK 走「等 2 秒重试」而不是「放弃 / 换网关」。
+            _sat = err_kind == "pool_saturated"
+            err_obj = {"error": {"message": err_msg,
+                                 "type": "rate_limit_error" if _sat else "server_error",
+                                 "code": "pool_saturated" if _sat else "service_unavailable",
+                                 **({"retry_after": 2} if _sat else {}),
                                  **_failure_evidence(err_kind, last_err_msg, last_err_status)}}
             if aggregate:
                 # 聚合模式：统一产出 JSON（调用方不是 SSE 客户端，
@@ -3666,10 +3786,13 @@ async def chat_completions(
         # 错误必须带上**正确的状态码**：把上游 400（参数错）报成 503（服务不可用）
         # 会让调用方去重试一个永远不会成功的请求，也会掩盖真实故障。
         err = payload_out["error"] or {}
+        # 补丁 WD-006：饱和走 429（同流式路径口径）。
+        saturated = err.get("code") == "pool_saturated"
         code = err.get("http_status") if err.get("source") == "gateway" else err.get("code")
-        status = code if isinstance(code, int) and 400 <= code < 600 else 503
+        status = 429 if saturated else (code if isinstance(code, int) and 400 <= code < 600 else 503)
+        retry_after = err.get("retry_after") if saturated else None
         return JSONResponse(status_code=status, content=payload_out,
-                            headers={"Retry-After": "3"} if status in (429, 502, 503, 504) else {})
+                            headers={"Retry-After": str(retry_after or 3)} if status in (429, 502, 503, 504) else {})
     return JSONResponse(content=payload_out)
 
 
@@ -3778,11 +3901,15 @@ async def responses_proxy(
                         break
                     if not retry_budget.available():
                         break
-                    acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
+                    sat_box = {}
+                    acc_i = await _select_account_with_wait(db2, sat_box=sat_box, exclude_ids=tried_ids, min_balance=1,
                                             model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                     if not acc_i:
+                        # 补丁 WD-006：池子忙（排队等到超时）≠ 真没号。
+                        if sat_box.get('hit') and not last_err_kind:
+                            last_err_kind = "pool_saturated"
                         break
                     tried_ids.add(acc_i.id)
                     held_uid = POOL.key_for(acc_i)
@@ -3910,11 +4037,15 @@ async def responses_proxy(
                 return JSONResponse(status_code=503, headers={"Retry-After": str(max(3, POOL.waf.remaining()))}, content={"error": {
                     "message": f"上游 WAF 拦截了网关出口 IP，已暂停轮转，请 {POOL.waf.remaining()}s 后重试",
                     "type": "server_error", "code": "service_unavailable"}})
+            # 补丁 WD-006：饱和走 429 + Retry-After（与 Go v1.11.2 同口径）。
+            # 非流式还能改状态码，就不要把「排队」报成 503「服务不可用」。
+            _sat = last_err_kind == "pool_saturated"
             return JSONResponse(
-                status_code=503,
-                headers={"Retry-After": "3"},
+                status_code=429 if _sat else 503,
+                headers={"Retry-After": "2" if _sat else "3"},
                 content={"error": {"message": _exhaustion_message(last_err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status),
-                                   "type": "server_error", "code": "service_unavailable",
+                                   "type": "rate_limit_error" if _sat else "server_error",
+                                   "code": "pool_saturated" if _sat else "service_unavailable",
                                    **_failure_evidence(last_err_kind, last_err_msg, last_err_status)}})
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
@@ -3960,11 +4091,15 @@ async def responses_proxy(
                             break
                         if not retry_budget.available():
                             break
-                        acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
+                        sat_box = {}
+                        acc_i = await _select_account_with_wait(db2, sat_box=sat_box, exclude_ids=tried_ids, min_balance=1,
                                                 model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                         if not acc_i:
+                            # 补丁 WD-006：池子忙（排队等到超时）≠ 真没号。
+                            if sat_box.get('hit') and not last_err_kind:
+                                last_err_kind = "pool_saturated"
                             break
                         tried_ids.add(acc_i.id)
                         held_uid = POOL.key_for(acc_i)
@@ -4136,7 +4271,12 @@ async def responses_proxy(
                 msg = _exhaustion_message("waf", last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
             else:
                 msg = _exhaustion_message(err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
-            yield f"data: {json.dumps({'type': 'error', 'error': {'message': msg, 'code': 503, **_failure_evidence(err_kind, last_err_msg, last_err_status)}}, ensure_ascii=False)}\n\n"
+            # 补丁 WD-006：饱和给 429 语义（流已开，只能体现在错误帧里）。
+            _sat = err_kind == "pool_saturated"
+            yield f"data: {json.dumps({'type': 'error', 'error': {'message': msg, 'code': 'pool_saturated' if _sat else 503,
+                                                                  'type': 'rate_limit_error' if _sat else 'server_error',
+                                                                  **({'retry_after': 2} if _sat else {}),
+                                                                  **_failure_evidence(err_kind, last_err_msg, last_err_status)}}, ensure_ascii=False)}\n\n"
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
             text = json.dumps({'type': 'error', **exc.payload()}, ensure_ascii=False)
@@ -4273,11 +4413,15 @@ async def anthropic_messages(
                         break
                     if not retry_budget.available():
                         break
-                    acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
+                    sat_box = {}
+                    acc_i = await _select_account_with_wait(db2, sat_box=sat_box, exclude_ids=tried_ids, min_balance=1,
                                             model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                     if not acc_i:
+                        # 补丁 WD-006：池子忙（排队等到超时）≠ 真没号。
+                        if sat_box.get('hit') and not last_err_kind:
+                            last_err_kind = "pool_saturated"
                         break
                     tried_ids.add(acc_i.id)
                     held_uid = POOL.key_for(acc_i)
@@ -4408,11 +4552,15 @@ async def anthropic_messages(
                 return JSONResponse(status_code=503, headers={"Retry-After": str(max(3, POOL.waf.remaining()))}, content={"type": "error", "error": {
                     "message": f"上游 WAF 拦截了网关出口 IP，已暂停轮转，请 {POOL.waf.remaining()}s 后重试",
                     "type": "overloaded_error"}})
+            # 补丁 WD-006：饱和走 429 + Retry-After（Anthropic 协议里 429 就是
+            # 限流的标准状态码，overloaded_error 也符合其 type 约定）。
+            _sat = last_err_kind == "pool_saturated"
             return JSONResponse(
-                status_code=503,
-                headers={"Retry-After": "3"},
+                status_code=429 if _sat else 503,
+                headers={"Retry-After": "2" if _sat else "3"},
                 content={"type": "error", "error": {"message": _exhaustion_message(last_err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status),
                                    "type": "overloaded_error",
+                                   **({"retry_after": 2} if _sat else {}),
                                    **_failure_evidence(last_err_kind, last_err_msg, last_err_status)}})
         except GatewayRejected as exc:
             await _record_gateway_rejection(exc, key.id, request)
@@ -4458,11 +4606,15 @@ async def anthropic_messages(
                             break
                         if not retry_budget.available():
                             break
-                        acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
+                        sat_box = {}
+                        acc_i = await _select_account_with_wait(db2, sat_box=sat_box, exclude_ids=tried_ids, min_balance=1,
                                                 model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                         if not acc_i:
+                            # 补丁 WD-006：池子忙（排队等到超时）≠ 真没号。
+                            if sat_box.get('hit') and not last_err_kind:
+                                last_err_kind = "pool_saturated"
                             break
                         tried_ids.add(acc_i.id)
                         held_uid = POOL.key_for(acc_i)
@@ -4651,7 +4803,10 @@ async def anthropic_messages(
                 msg = _exhaustion_message("waf", last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
             else:
                 msg = _exhaustion_message(err_kind, last_err_msg, retry_budget.used, len(order) if order else 0, last_err_status)
+            # 补丁 WD-006：饱和在错误帧里标出来（流已开，HTTP 状态改不了）。
+            _sat = err_kind == "pool_saturated"
             error = {'type': 'error', 'error': {'message': msg, 'type': 'overloaded_error',
+                                               **({'retry_after': 2} if _sat else {}),
                                                **_failure_evidence(err_kind, last_err_msg, last_err_status)}}
             yield 'event: error\ndata: ' + json.dumps(error, ensure_ascii=False) + '\n\n'
         except GatewayRejected as exc:

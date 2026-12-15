@@ -71,9 +71,35 @@ def service():
             status_code=503,
             detail="检查更新不可用：缺少 packaging，请用运行服务的 Python 执行 python -m pip install -r requirements.txt",
         ) from exc
-    base = Path(tempfile.gettempdir()) / "workbuddy2api-releases"
-    base.mkdir(exist_ok=True)
-    return UpdateService(base)
+    return UpdateService(_cache_dir())
+
+
+def _cache_dir() -> Path:
+    """发布清单缓存目录：**持久目录优先，%TEMP% 只做兜底**。
+
+    ## 为什么不能直接用 `tempfile.gettempdir()`
+
+    `service()` 是 `lru_cache(maxsize=1)`，整个进程只构造一次，构造时
+    `base.mkdir()` 也只跑一次。而 `%TEMP%` 是会被系统在运行时清掉的
+    （Windows 存储感知 / 磁盘清理 / 安全软件）—— 目录一没，之后每次
+    `check()` 写缓存都抛
+    `[Errno 2] No such file or directory: 'C:\\\\Users\\\\ADMINI~1\\\\AppData\\\\Local\\\\Temp\\\\workbuddy2api-releases\\\\releases-cache-windows.tmp'`，
+    用户看到的就是「检查更新失败：[Errno 2] …」。
+
+    改成客户端数据目录下的 `cache/`：与账号库同处一个持久卷，重启不丢、
+    升级不丢；`UpdateService` 自己也每次写前补 mkdir（双保险）。
+    拿不到数据目录（极端权限问题）时仍然退回 `%TEMP%`。
+    """
+    try:
+        from desktop.common import data_dir
+
+        cache = Path(data_dir()) / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        return cache
+    except Exception:  # noqa: BLE001 - 兜底到临时目录，检查更新仍要能用
+        base = Path(tempfile.gettempdir()) / "workbuddy2api-releases"
+        base.mkdir(parents=True, exist_ok=True)
+        return base
 
 
 @router.get("/releases", dependencies=[Depends(require_admin)])

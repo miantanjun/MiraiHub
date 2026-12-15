@@ -15,6 +15,7 @@ import {
   getCurrentPlatform,
   listPlatforms,
   putCurrentPlatform,
+  type PlatformCapabilities,
   type PlatformSpec,
 } from '@/api/platforms'
 import { PLATFORM_HEADER_NAME, PLATFORM_STORAGE_KEY, setHeaderProvider } from '@/api/http'
@@ -108,6 +109,8 @@ export const usePlatformStore = defineStore('platform', () => {
   const items = ref<PlatformSpec[]>([])
   const platform = ref(DEFAULT_PLATFORM)
   const realm = ref('')
+  /** 部署级能力（/api/platforms 的 capabilities；老后端没有这个字段 → 空对象）。 */
+  const capabilities = ref<PlatformCapabilities>({})
   /** 计数缓存：平台 id 或 "平台:区域" → 账号数（取不到就是 undefined，显示 —）。 */
   const counts = ref<Record<string, number>>({})
   const loaded = ref(false)
@@ -233,6 +236,10 @@ export const usePlatformStore = defineStore('platform', () => {
   async function fetchList(): Promise<PlatformSpec[] | null> {
     try {
       const payload = await listPlatforms()
+      // 部署级能力随列表一起回来：允许与否决定「扫描本机」是可用还是禁用带原因。
+      capabilities.value = payload?.capabilities && typeof payload.capabilities === 'object'
+        ? payload.capabilities
+        : {}
       const list = Array.isArray(payload?.items) ? payload.items : []
       return list.length ? list : [fallbackPlatformSpec()]
     } catch (error) {
@@ -241,6 +248,17 @@ export const usePlatformStore = defineStore('platform', () => {
       return null
     }
   }
+
+  /**
+   * 「扫描本机 / 导入本机 / 注入本机」在这个部署里可用吗。
+   *
+   * 后端 `APP_ENV=prod` 会把这一族打成 404（admin/env_guard.py），但平台
+   * 能力声明仍是 `supports_local_scan: true`。入口必须读这个值，否则用户
+   * 点下去只看到「扫描本机失败：Not Found」。
+   * 老后端没有 `capabilities` → `undefined` → 当作可用（保持旧行为）。
+   */
+  const localScanAllowed = computed<boolean>(() => capabilities.value.local_scan?.allowed !== false)
+  const localScanReason = computed<string>(() => String(capabilities.value.local_scan?.reason || ''))
 
   /** 重新拉 /api/platforms 并刷新账号数（导入/删除/刷新账号后调用）。 */
   async function refreshCounts(): Promise<void> {
@@ -362,6 +380,9 @@ export const usePlatformStore = defineStore('platform', () => {
     platform,
     realm,
     counts,
+    capabilities,
+    localScanAllowed,
+    localScanReason,
     loaded,
     busy,
     current,

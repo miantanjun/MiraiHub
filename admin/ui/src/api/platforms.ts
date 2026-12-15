@@ -92,11 +92,32 @@ export interface PlatformLoaderStatus {
   failed: Record<string, string>
 }
 
+/**
+ * 部署级能力（与具体平台无关，随 `/api/platforms` 一起下发）。
+ *
+ * `local_scan`：`APP_ENV=prod` 时后端把 `/api/accounts/scan-local`、
+ * `/api/accounts/import-local`、`/api/accounts/{id}/inject` 直接 404（admin/env_guard.py）。
+ * 前端必须按它把「扫描本机」入口**禁用并写明原因** —— 否则用户点下去
+ * 只看到「扫描本机失败：Not Found」，完全猜不到是部署开关。
+ */
+export interface PlatformCapabilities {
+  local_scan?: {
+    allowed?: boolean
+    reason?: string
+  }
+  fs_ops?: {
+    allowed?: boolean
+  }
+  app_env?: string
+}
+
 export interface PlatformListPayload {
   items: PlatformSpec[]
   /** 默认平台（registry.DEFAULT_PLATFORM，恒为 workbuddy）。 */
   default: string
   loader: PlatformLoaderStatus
+  /** 部署级能力；老后端没有这个字段（按「允许」处理，保持旧行为）。 */
+  capabilities?: PlatformCapabilities
 }
 
 export interface PlatformCurrent {

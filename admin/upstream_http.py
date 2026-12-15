@@ -19,6 +19,33 @@ _ssl_lock = threading.Lock()
 _logger = logging.getLogger(__name__)
 UPLOAD_CHUNK_BYTES = 64 * 1024
 
+# ── WorkDaddy 补丁 WD-003b：出站设备头的**线上真值**观测 ────────────────
+# 为什么不在拼头的地方看：我们有两处 `_apply_device_headers`（converter.py 的
+# CredentialManager 与 platform/workbuddy/core/backend.py 的 AccountSession），
+# 后一处因为 `cm.get_headers()` 已经带了这个头而**必然 early return**。在拼头
+# 处打日志会得出「没发出去」的错误结论 —— 实际是第二处被短路了。
+# 所以观测点必须放在 httpx 真正发包之前，那是唯一不会被短路的地方。
+# 默认关闭（生产每请求一行太吵），排障时 `ADMIN_WB_DEVICE_TRACE=1` 打开。
+_DEVICE_TRACE = os.getenv("ADMIN_WB_DEVICE_TRACE", "0").strip().lower() in ("1", "true", "yes", "on")
+_device_logger = logging.getLogger("admin.wb_device")
+
+
+async def _device_wire_probe(request) -> None:
+    """httpx 请求钩子：记录实际出站的设备头（不含其它敏感头）。
+
+    ⚠️ 必须是 **async**：`httpx.AsyncClient` 会对每个 request hook 做
+    `await hook(request)`，传同步函数会得到 `await None`，报
+    `TypeError: object NoneType can't be used in 'await' expression`
+    并把整次对话打成 503（踩过一次）。
+    """
+    try:
+        dev = request.headers.get("x-device-id-list") or ""
+        _device_logger.info("出站线上 uid=%s path=%s device=%s",
+                            (request.headers.get("x-user-id") or "")[:8],
+                            request.url.path, dev[:70] or "<缺失>")
+    except Exception:          # 观测绝不能挡住业务请求
+        pass
+
 
 def upstream_trust_env() -> bool:
     """上游请求是否继承系统代理/环境变量（HTTP_PROXY 等）。
@@ -699,6 +726,8 @@ async def client(request, timeout, limits, *, retry_budget=None):
                                              trust_env=upstream_trust_env())
     kwargs['transport'] = _BorrowedTransport(transport, recovery=recovery,
                                              budget=retry_budget, limits=limits, scope=scope)
+    if _DEVICE_TRACE:
+        kwargs['event_hooks'] = {'request': [_device_wire_probe]}
     try:
         async with httpx.AsyncClient(**kwargs) as connection:
             yield connection

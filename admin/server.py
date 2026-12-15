@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -49,6 +49,12 @@ from admin.routers import images
 from admin.routers import videos
 from admin.routers import agent as agent_router
 from admin.routers import mcp as mcp_router
+# WorkDaddy 补丁 WD-002（S0）：`/healthz` 外壳契约。上游没有这个端点，
+# 而 daemon（normalizeGatewayHealth）与路由器 wd-portal 探活都依赖它。
+from admin.routers import healthz as healthz_router
+# WorkDaddy 补丁 WD-007（S2 前置）：`/status` 号池快照。daemon 的
+# `GET /api/gateway/pool` 靠它填面板，上游没有这个端点。
+from admin.routers import status_compat as status_compat_router
 from admin.routers import growth_center
 from admin.routers import ip_management
 from admin import credit_journal  # register transactional balance observations
@@ -171,6 +177,40 @@ app.add_middleware(
 )
 
 
+#: 「访问链接已过期」的落地页（只在**带着失效 Cookie 的浏览器导航**时返回）。
+#:
+#: 为什么不直接回 404：邀请链接通常被存成书签、转发给朋友，访问 Cookie 只有
+#: 4 小时。第二天打开就是「页面不存在」，用户只会以为公开入口 / 官方授权坏了。
+#: 这一页只做一件事：说清「链接过期了，找管理员再要一条」。
+_JOIN_EXPIRED_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>访问链接已过期</title>
+<style>
+  :root{color-scheme:light dark}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;
+       font:15px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+       background:#0f1115;color:#e8eaed;padding:24px}
+  .card{max-width:520px;width:100%;border:1px solid #2a2f3a;border-radius:14px;
+        padding:28px 26px;background:#161a22}
+  h1{margin:0 0 10px;font-size:19px}
+  p{margin:0 0 10px;color:#aab2c0}
+  ol{margin:10px 0 0;padding-left:20px;color:#cbd3e1}
+  code{background:#0f1115;border:1px solid #2a2f3a;border-radius:6px;padding:1px 6px}
+</style></head>
+<body><div class="card">
+  <h1>访问链接已过期</h1>
+  <p>这条链接的访问凭据已经失效（默认有效期 4 小时），所以页面不再可用。
+     这不是入口故障，也不是「官方授权」坏了。</p>
+  <p>找管理员重新发一条访问链接即可：</p>
+  <ol>
+    <li>控制台 →「开放入口」→ 生成访问链接；</li>
+    <li>把新链接发给需要注册的人（旧链接同时作废）；</li>
+    <li>想少发几次就调大 <code>访问有效期</code>。</li>
+  </ol>
+</div></body></html>"""
+
+
 @app.middleware("http")
 async def _join_gate_middleware(request: Request, call_next):
     """join 入口的统一门禁：没有有效访问 Cookie 一律 404。
@@ -204,6 +244,19 @@ async def _join_gate_middleware(request: Request, call_next):
         except Exception:  # noqa: BLE001 - 数据库不可用时 fail-closed
             allowed = False
         if not allowed:
+            # 拿着**已经失效的**访问 Cookie 回来说：「链接过期了，找管理员再要一条」。
+            #
+            # 为什么单独区分：访问 Cookie 的有效期默认 4 小时（access_ttl），
+            # 而邀请链接往往被存成书签 / 转发给朋友。第二天再打开就是 404
+            # 「页面不存在」—— 用户只会以为「公开入口坏了 / 官方授权用不了了」，
+            # 完全不知道是链接过期。这是 2026-12-02 的报障原话。
+            #
+            # 探测者不带 Cookie 时仍然是纯 JSON 404（不告诉它入口存在）。
+            stale = request.cookies.get("join_access", "")
+            wants_html = "text/html" in (request.headers.get("accept") or "")
+            if stale and wants_html:
+                return HTMLResponse(_JOIN_EXPIRED_HTML, status_code=404,
+                                    headers={"Cache-Control": "no-store"})
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
     return await call_next(request)
 
@@ -253,6 +306,12 @@ async def _security_headers(request: Request, call_next):
     # 启动断言那一条就形同虚设。
     if request.url.path in _DOCS_PATHS and (
             not settings.ENABLE_DOCS or env_guard.IS_PROD):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    # 面板只服务本机（WorkDaddy WD-010）：经公网隧道进来的 /admin* 一律当作
+    # 不存在 —— 连登录页都不给看，公网上没有可暴力破解的入口。
+    # 公网只剩 /v1/* 的 API 面（客户端本来就只用这一层）。
+    if (str(request.headers.get(_TUNNEL_MARK_HEADER) or "").strip()
+            and request.url.path.startswith("/admin")):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -323,6 +382,18 @@ DESKTOP_SHELL_HEADER = "X-MiraiHub-Desktop"
 _DESKTOP_CSP_QUERY_LEGACY = (os.getenv("DESKTOP_CSP_QUERY_LEGACY", "0").strip().lower()
                              in ("1", "true", "yes", "on"))
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+#: frpc 隧道标记头（WorkDaddy WD-010）。
+#:
+#: `tunnel/frpc.toml` 里 `requestHeaders.set.x-workdaddy-tunnel = "1"`：
+#: 凡是经公网隧道进来的请求都会被盖这个头，而且是 frp **覆盖写** ——
+#: 外部客户端自带同名头也会被改写，伪造不了。
+#:
+#: 为什么必须靠它：隧道用 `https2http` 插件在本机终结 TLS，再以明文 HTTP
+#: 转发到 127.0.0.1:7863，`hostHeaderRewrite = "127.0.0.1"` 又把 Host 改掉。
+#: 于是公网请求在服务端看起来和"本机浏览器"**完全一致**（对端回环 + Host 回环），
+#: 单看这两项做本机免登录，等于把面板对公网敞开。
+_TUNNEL_MARK_HEADER = "x-workdaddy-tunnel"
 
 
 def desktop_shell_request(query_desktop: bool, header_value: str, user_agent: str,
@@ -511,7 +582,15 @@ app.add_middleware(
 )
 from admin import join_invite
 from admin.join_limits import JoinAdmissionMiddleware
-app.add_middleware(JoinAdmissionMiddleware, max_active=settings.JOIN_MAX_CONCURRENT)
+app.add_middleware(
+    JoinAdmissionMiddleware,
+    max_active=settings.JOIN_MAX_CONCURRENT,
+    # 2026-12-02：原来只有一把全局计数（默认 4），一个人开 4 个请求就能把
+    # 公开注册入口对所有人锁死。现在按客户端分名额 + 有界排队
+    # （等待时长实时读 JOIN_ADMIT_WAIT），见 admin/join_limits.py。
+    per_client=getattr(settings, "JOIN_MAX_PER_CLIENT", 3),
+    live=True,
+)
 
 from admin.request_metrics import TimingMiddleware
 app.add_middleware(TimingMiddleware, persist=True)
@@ -1096,6 +1175,12 @@ if os.getenv("WORKBUDDY_ANDROID") == "1":
     accounts.router.routes[:] = [route for route in accounts.router.routes
                                 if getattr(route, "path", "") not in
                                 ("/api/accounts/scan-local", "/api/accounts/import-local", "/api/accounts/{acc_id}/inject")]
+# `/healthz` 注册在所有鉴权路由之前 —— 它必须恒无鉴权（探活），
+# 且路径是根级的，与 `/api/*` 不冲突。
+app.include_router(healthz_router.router)
+# 同上：根级 `/status`，自带 Bearer 校验（daemon 送的是网关 `.api_key`），
+# 不走 `admin` 的 JWT 中间件白名单。
+app.include_router(status_compat_router.router)
 app.include_router(accounts.router)
 app.include_router(keys.router)
 app.include_router(models.router)
@@ -1977,6 +2062,39 @@ def _console_allowed(request: Request) -> bool:
         return False
 
 
+#: 「本机回环免登录」开关（WorkDaddy 迁移 WD-010）。
+#:
+#: 动机：面板只给自己用，本机浏览器每次都要输密码很烦。但**不能**用
+#: `local_runtime()` 那种全局开关 —— 它一旦为真，公网请求同样免票
+#: （历史事故 R2 就是这么来的）。这里只在「对端与 Host 双双回环」时放行。
+_LOOPBACK_AUTO_LOGIN = (os.getenv("ADMIN_LOOPBACK_AUTO_LOGIN", "0").strip().lower()
+                         in ("1", "true", "yes", "on"))
+
+
+def loopback_request(request: Request) -> bool:
+    """是否「本机浏览器直连」（纯函数，便于单测）。
+
+    三条判据缺一不可：
+      1. **没有** `x-workdaddy-tunnel` 标记头 —— 经公网隧道来的请求在
+         对端地址与 Host 上都和本机一模一样（见 `_TUNNEL_MARK_HEADER`），
+         只靠地址判会直接放行公网；
+      2. 对端地址是回环；
+      3. Host 头（去掉端口）是回环 —— 挡 DNS rebinding：恶意页面把
+         `evil.com` 解析到 127.0.0.1 时，对端是回环，但 Host 是 `evil.com`。
+
+    失效方向是安全的：任何一条判不出来就退回"要密码"。
+    """
+    if str(request.headers.get(_TUNNEL_MARK_HEADER) or "").strip():
+        return False
+    host = str(request.headers.get("host") or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    client = request.client.host if request.client else ""
+    return str(client) in _LOOPBACK_HOSTS and host in _LOOPBACK_HOSTS
+
+
 def _admin_cookie_params(request: Request, max_age: int):
     """保留给旧调用点：会话 Cookie 的参数（设备/CSRF Cookie 见 _attach_auth_cookies）。"""
     https = _is_https(request)
@@ -2026,13 +2144,32 @@ def admin_index(request: Request):
     if not (UI_DIST / "index.html").is_file():
         _log_ui_missing()
         raise HTTPException(status_code=404)
-    if not _console_allowed(request):
+    authed = _console_allowed(request)
+    issued = None
+    if not authed and _LOOPBACK_AUTO_LOGIN and loopback_request(request):
+        # 本机浏览器（127.0.0.1 / localhost，且 Host 头也是回环）首次进入：
+        # 直接签一条完整会话并下发三枚 Cookie，前端路由守卫拿到的就是
+        # 「已登录」。公网（Host=api.lyonn.fun:17443）走不到这里，仍要密码。
+        device_id, new_device = _ensure_device_id(request)
+        token, _row = _issue_admin_session(
+            request,
+            ip=(request.client.host if request.client else ""),
+            fingerprint=None, device_id=device_id)
+        issued = (token, device_id, new_device)
+        authed = True
+        logger.info("本机回环免登录：已自动签发后台会话 sid=%s",
+                    _row.sid[:8])
+    if not authed:
         login = UI_DIST / "login.html"
         if not login.is_file():
             _log_ui_missing()
             raise HTTPException(status_code=404)
         return FileResponse(login, headers=dict(_UI_HTML_HEADERS))
-    return FileResponse(UI_DIST / "index.html", headers=dict(_UI_HTML_HEADERS))
+    response = FileResponse(UI_DIST / "index.html", headers=dict(_UI_HTML_HEADERS))
+    if issued is not None:
+        _attach_auth_cookies(response, request, issued[0], issued[1], issued[2],
+                             rotate_csrf=True)
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -2261,13 +2398,24 @@ _JOIN_BOOTSTRAP_HTML = """<!DOCTYPE html>
   <div class="spin" id="spin"></div>
   <div id="msg">正在验证访问链接…</div>
 </div>
-<script>
+<noscript><div class="box" style="margin-top:12px">浏览器禁用了脚本，无法自动验证链接；请联系管理员。</div></noscript>
+<script src="/j.js" defer></script>
+</body></html>"""
+
+#: 引导页的脚本。**必须是外链**：这个页面走的是普通页面 CSP（`script-src 'self'`），
+#: 内联脚本会被浏览器直接拦掉 —— 表现就是「点了邀请链接，转圈然后说链接已失效」。
+#:
+#: 2026-12-02 实测：内联版被杀，浏览器报
+#: `Executing inline script violates ... 'script-src 'self'' ... sha256-kOsuEVLH3ZIl...`
+#: 于是票据**从来没被兑换过**，公开入口 100% 打不开。这不是「链接过期」，
+#: 是页面脚本压根没跑。
+_JOIN_BOOTSTRAP_JS = """"use strict";
 (function () {
-  "use strict";
   function fail() {
     var s = document.getElementById("spin");
     if (s) s.style.display = "none";
-    document.getElementById("msg").textContent = "链接已失效，请向管理员重新索取。";
+    var m = document.getElementById("msg");
+    if (m) m.textContent = "链接已失效，请向管理员重新索取。";
   }
   var m = (location.hash || "").match(/^#k=(.+)$/);
   if (!m) { fail(); return; }
@@ -2285,8 +2433,7 @@ _JOIN_BOOTSTRAP_HTML = """<!DOCTYPE html>
     location.replace("/join");
   }).catch(fail);
 })();
-</script>
-</body></html>"""
+"""
 
 
 @app.get("/j", include_in_schema=False)
@@ -2294,6 +2441,17 @@ def join_bootstrap():
     return HTMLResponse(_JOIN_BOOTSTRAP_HTML,
                         headers={"Cache-Control": "no-store, no-cache, must-revalidate",
                                  "Referrer-Policy": "no-referrer"})
+
+
+@app.get("/j.js", include_in_schema=False)
+def join_bootstrap_script():
+    """`/j` 的票据兑换脚本（同源外链，`script-src 'self'` 下可执行）。
+
+    不设长缓存：这段脚本与票据协议强绑定，改一处就要立刻生效。
+    """
+    return Response(_JOIN_BOOTSTRAP_JS, media_type="application/javascript",
+                    headers={"Cache-Control": "no-store, no-cache, must-revalidate",
+                             "X-Content-Type-Options": "nosniff"})
 
 
 import mimetypes

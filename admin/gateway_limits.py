@@ -325,6 +325,23 @@ async def _finish_thread(fn, *args):
         raise
 
 
+def _sane_seconds(value, fallback: float) -> float:
+    """把配置读来的秒数收敛成「有限的正数」。
+
+    ⚠️⚠️ 环境变量写成 `nan` / `inf` / 负数时 `float()` 不报错，但预算会变成
+    NaN：`budget <= 0` 对 NaN 恒为 False ⇒ 监管循环 `while True` 永不退出，
+    请求挂死到进程重启（`min(NaN, 1.0)` 在 CPython 里也不保证给 1.0）。
+    `inf` 则让 hard_cap 变成 inf，僵尸请求永远不被兜底。
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if seconds != seconds or seconds in (float('inf'), float('-inf')) or seconds <= 0:
+        return fallback
+    return seconds
+
+
 class GatewayAdmissionMiddleware:
     def __init__(self, app, wait_timeout=None, max_waiters_per_key=8, max_waiters=128,
                  request_timeout=None, dynamic_settings=False):
@@ -445,7 +462,9 @@ class GatewayAdmissionMiddleware:
                 or scope.get('method', 'GET').upper() != 'POST' or not self.request_timeout):
             return await self._dispatch(scope, receive, send)
 
-        state = {'timed_out': False, 'started': False, 'complete': False, 'sse': False}
+        state = {'timed_out': False, 'started': False, 'complete': False,
+                 'sse': False, 'last': 0.0}
+        loop = asyncio.get_running_loop()
 
         async def tracked_send(message):
             if state['timed_out']:
@@ -457,13 +476,55 @@ class GatewayAdmissionMiddleware:
                 state['sse'] = any(name.lower() == b'content-type' and
                                    b'text/event-stream' in value.lower()
                                    for name, value in message.get('headers', []))
+            # 每次真正下发都算一次「有进展」，供流式阶段的静默判据使用。
+            state['last'] = loop.time()
             await send(message)
             if is_final_body:
                 state['complete'] = True
 
+        started_at = loop.time()
+        state['last'] = started_at
+        # 配置值先收敛成有限正数（见 `_sane_seconds` 的注释：NaN 会让监管死循环）
+        request_timeout = _sane_seconds(self.request_timeout, 900.0)
+        #: 绝对上限：即便一直在吐字，也不允许一条请求挂一整天。
+        hard_cap = max(request_timeout * 4.0, 3600.0)
+
+        def _budget() -> float:
+            """剩余预算（秒）。
+
+            ## 为什么 SSE 之后不能再用端到端时限
+
+            原实现只有**一个** `asyncio.wait(timeout=request_timeout)`，
+            于是「响应头之前」和「已经边算边吐」被当成同一件事。agent 干活
+            时一条请求持续输出十几分钟很常见（工具循环、长文件改写），
+            端到端硬上限会在**正常输出中途**把流掐断，客户端只看到
+            `Request exceeded the N-second gateway limit`（SSE 里是一帧
+            `event: error`），看起来像上游故障，实际是自家中间件。
+
+            设计口径本来就是两段：
+              * 响应头之前 → 等上游首字节，受 `GATEWAY_REQUEST_TIMEOUT`；
+              * 已进入 SSE   → 只看**静默间隔** `STREAM_IDLE_TIMEOUT`，
+                外加一个 `hard_cap` 兜底防僵尸。
+            """
+            now = loop.time()
+            if state['complete']:
+                return 0.0
+            if state['started'] and state['sse']:
+                idle_limit = _sane_seconds(
+                    getattr(settings, 'STREAM_IDLE_TIMEOUT', 600), 600.0)
+                return min(state['last'] + idle_limit,
+                           started_at + hard_cap) - now
+            return started_at + request_timeout - now
+
         request = asyncio.create_task(self._dispatch(scope, receive, tracked_send))
         try:
-            done, _ = await asyncio.wait({request}, timeout=self.request_timeout)
+            while True:
+                budget = _budget()
+                if budget <= 0:
+                    break
+                done, _ = await asyncio.wait({request}, timeout=min(budget, 1.0))
+                if request in done:
+                    return request.result()
         except asyncio.CancelledError:
             request.cancel()
             await asyncio.wait({request}, timeout=1.0)
@@ -473,8 +534,13 @@ class GatewayAdmissionMiddleware:
                 except BaseException:
                     pass
             raise
-        if request in done:
-            return request.result()
+
+        if state['complete']:
+            # 响应体已经完整下发、只是任务还没收尾：不算超时，
+            # 也不能记 `request_timeout`（否则指标里会出现假超时）。
+            if not request.done():
+                request.add_done_callback(self._consume_task)
+            return
 
         state['timed_out'] = True
         from admin import request_metrics
@@ -509,9 +575,16 @@ class GatewayAdmissionMiddleware:
                     status_code=504, headers={'Retry-After': '1'})
                 await response(scope, receive, send)
             elif state['sse']:
+                # 走到这里是因为「流已经开始了」却长时间没有新数据（静默超时）
+                # 或触到 hard_cap。文案必须点明是静默，否则用户会以为撞了
+                # 端到端总时限 —— 那两者排查方向完全不同。
+                idle_limit = float(
+                    getattr(settings, 'STREAM_IDLE_TIMEOUT', 600) or 600)
                 body = ('event: error\ndata: ' + json.dumps(
-                    {'error': {'message': f'Request exceeded the {self.request_timeout:g}-second gateway limit',
-                               'type': 'timeout', 'code': 'request_timeout'}}) + '\n\n').encode()
+                    {'error': {'message': (
+                        f'Request exceeded the {self.request_timeout:g}-second '
+                        f'gateway limit (stream idle > {idle_limit:g}s)'),
+                        'type': 'timeout', 'code': 'request_timeout'}}) + '\n\n').encode()
                 await send({'type': 'http.response.body', 'body': body, 'more_body': False})
             else:
                 await send({'type': 'http.response.body', 'body': b'', 'more_body': False})

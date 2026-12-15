@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from admin import env_guard
 from admin.db import get_db
 from admin.models import Account, SystemSetting
 from admin.platform import registry
@@ -191,6 +192,23 @@ def list_platforms(_: bool = Depends(require_admin), db: Session = Depends(get_d
         "items": items,
         "default": registry.DEFAULT_PLATFORM,
         "loader": loader_status(),
+        # 部署级能力（与平台无关）：控制台据此决定「扫描本机」这类入口
+        # 是显示、禁用（带原因）还是隐藏。
+        #
+        # 为什么必须有：`APP_ENV=prod` 时后端把 `/api/accounts/scan-local`
+        # 直接 404（env_guard.PROD_BLOCKED_PREFIXES），而前端仍然画着
+        # 「扫描本机」按钮 —— 用户点下去看到的是
+        # 「扫描本机失败：Not Found」，根本猜不到是部署开关。
+        "capabilities": {
+            "local_scan": {
+                "allowed": env_guard.local_scan_allowed(),
+                "reason": env_guard.local_scan_blocked_reason(),
+            },
+            "fs_ops": {
+                "allowed": env_guard.fs_ops_allowed(),
+            },
+            "app_env": env_guard.APP_ENV,
+        },
     }
 
 

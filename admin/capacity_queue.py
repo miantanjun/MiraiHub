@@ -73,6 +73,18 @@ class CapacityQueue:
             self.retry_at.pop(ticket['scope'], None)
         self._wake()
 
+    def _rotate(self, key):
+        """把刚尝试过的 Key 转到队尾（所有退出路径都要转）。
+
+        原来只有「`attempt()` 正常返回」这一条路径会轮转：一旦 `attempt()`
+        抛异常或协程被取消，这个 Key 就停在队首，后面的 Key 全被饿死 ——
+        表现是「某个模型的请求一直超时，其它模型也跟着排队」。
+        """
+        if key in self.rotation:
+            while self.rotation[0] != key:
+                self.rotation.rotate(-1)
+            self.rotation.rotate(-1)
+
     async def run(self, key, attempt, timeout, scope=None):
         """attempt returns (leased_account, can_retry); caller retains ownership."""
         key = str(key)
@@ -93,15 +105,16 @@ class CapacityQueue:
                 if self._next() is ticket:
                     self.active = ticket
                     generation = self.generation
-                    account, retry = await attempt()
+                    try:
+                        account, retry = await attempt()
+                    finally:
+                        # 轮转必须覆盖异常与取消：只在成功路径轮转时，
+                        # 一个总抛异常的 Key 会永久霸占队首。
+                        self.active = None
+                        self._rotate(key)
                     attempted = True
-                    self.active = None
                     # Rotate after each attempt, including unsuccessful scopes.
                     # A busy bound pool/model cannot hold up a healthy scope.
-                    if key in self.rotation:
-                        while self.rotation[0] != key:
-                            self.rotation.rotate(-1)
-                        self.rotation.rotate(-1)
                     if account is not None or not retry:
                         return account
                     ticket['ready'] = (time.monotonic() + self.retry_interval

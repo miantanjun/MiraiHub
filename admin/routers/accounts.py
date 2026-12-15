@@ -124,6 +124,8 @@ def _platform_import_module(storage: str):
         "minimax": "admin.platform.minimax.services.accounts",
         "wps-lingxi": "admin.platform.wps_lingxi.services.accounts",
         "wps_lingxi": "admin.platform.wps_lingxi.services.accounts",
+        # 星驰：纯 API Key 平台，text 里一行一个 sk- key 即可（import_batch 自带解析）
+        "xingchi": "admin.platform.xingchi.services.accounts",
     }
     modname = mapping.get((storage or "").lower())
     if not modname:
@@ -811,6 +813,13 @@ def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,
     if uid:
         acc.uid = uid
     eid = str(prof.get("enterpriseId") or meta.get("enterprise_id") or "")
+    # 个人版哨兵（"personal"）不能写进 enterprise_id：写进去等于把这个号
+    # 永久当企业号用（积分口径、归属头、健康检查都会跟着错）。
+    try:
+        from converter import normalize_enterprise_id as _norm_eid
+        eid = _norm_eid(eid)
+    except Exception:                       # 极端 standalone 场景下保持原值
+        pass
     if eid:
         acc.enterprise_id = eid
     if meta.get("domain"):

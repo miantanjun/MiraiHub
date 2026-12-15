@@ -278,6 +278,37 @@ def find_auth_file() -> Path | None:
 # Auth 凭据管理（读 + 自动刷新 + 回写）
 # ---------------------------------------------------------------------------
 
+#: 上游把「个人版」也塞进 `enterpriseId` / `enterprise_id` 的哨兵值。
+#:
+#: 2026-12-03 现场（手机号登录的号）：令牌声明的 `enterprise_id` 字面量就是
+#: `"personal"`，`/v2/plugin/accounts` 也照这个值返回；再拿它去打
+#: `/v2/plugin/accounts` 上游会回 **403 `enterprise not found`** —— 说明它
+#: 不是一个真的企业 ID，只是「个人版」的占位串。
+#:
+#: 官方客户端的真实分派点是 `type === "personal"`（账号选择、模型路径都按
+#: type 走），`enterpriseId || "personal"` 只用来拼
+#: `/console/enterprises/{段}/models` 的**路径段**。所以判定必须排除哨兵，
+#: 否则会出现两种错：
+#:   * 积分页把个人版显示成「企业版周期额度」（`get-enterprise-user-usage`
+#:     对哨兵号会回一个 2000 的默认值，且 `cycleResetTime` 为空 → 长期有效）；
+#:   * 请求带上 `X-Enterprise-Id: personal`，把个人号送进企业链路。
+_PERSONAL_ENTERPRISE_IDS = frozenset({"personal", "default", "none", "null", "0", "-"})
+
+
+def is_personal_enterprise_id(value: object) -> bool:
+    """这个 enterpriseId 是不是「个人版」哨兵（不是真企业 ID）。"""
+    return str(value or "").strip().lower() in _PERSONAL_ENTERPRISE_IDS
+
+
+def normalize_enterprise_id(value: object) -> str:
+    """把上游给的企业 ID 归一成「真企业 ID 或空串」。
+
+    统一入口：入库、拼头、判企业版都走它，避免三处各写一套判据。
+    """
+    eid = str(value or "").strip()
+    return "" if is_personal_enterprise_id(eid) else eid
+
+
 def _get_turing_device_token() -> str | None:
     """Compatibility hook retained for callers that patch the old helper.
 
@@ -469,8 +500,9 @@ class CredentialManager:
         }
         # 企业账号才发归属头：官方只在 enterpriseId 非空时设置它们，
         # 个人账号请求里根本没有这两个头（发空值反而是特征）。
-        enterprise = str(account.get("enterpriseId")
-                         or account.get("enterprise_id") or "").strip()
+        # `"personal"` 是个人版哨兵，绝不能当企业 ID 发出去。
+        enterprise = normalize_enterprise_id(account.get("enterpriseId")
+                                             or account.get("enterprise_id") or "")
         if enterprise:
             h["X-Enterprise-Id"] = enterprise
             h["X-Tenant-Id"] = enterprise
@@ -666,8 +698,11 @@ class CredentialManager:
         于是去调个人积分接口、拿到空结果 —— 表现就是「企业号积分恒为 0」。
         以库里的 `accounts.enterprise_id` 为准补一次，并随 `export_json()`
         一起回写，后续所有请求（含 X-Enterprise-Id 头）都正确。
+
+        个人版哨兵（`"personal"` 之类）不进凭证：它不是企业 ID，写进去只会
+        把个人号带进企业链路（见 `_PERSONAL_ENTERPRISE_IDS`）。
         """
-        eid = str(enterprise_id or "").strip()
+        eid = normalize_enterprise_id(enterprise_id)
         if not eid:
             return
         with self._lock:
@@ -680,13 +715,24 @@ class CredentialManager:
     def is_enterprise(self) -> bool:
         """是否企业版账号。
 
-        判据与官方客户端完全一致（`isEnterpriseAccount`）：
-        `account.enterpriseId` 非空即是企业版。个人版请求里根本没有这个字段。
+        判据与官方客户端对齐，但**排除个人版哨兵**：
+
+        * 官方 `isEnterpriseAccount` 只看 `enterpriseId` 非空，会被上游塞进来的
+          `"personal"` 骗到（2026-12-03 实测：手机号登录的令牌声明就是
+          `enterprise_id: "personal"`，拿它去问 `/v2/plugin/accounts` 回
+          403 `enterprise not found`）；
+        * 真正的分派点是 `type === "personal"`，`enterpriseId || "personal"`
+          只用来拼模型路径段。
+
+        所以：`type` 是 personal → 个人版；`enterpriseId` 是哨兵 → 个人版；
+        其余非空才按企业版。
         """
         s = self._session()
         acct = s.get("account") or {}
+        if str(acct.get("type") or "").strip().lower() == "personal":
+            return False
         eid = acct.get("enterpriseId") or acct.get("enterprise_id") or ""
-        return bool(str(eid).strip())
+        return bool(normalize_enterprise_id(eid))
 
     def fetch_enterprise_usage(self) -> dict | None:
         """企业版周期额度（官方 `getEnterpriseUsage` 的同构实现）。
@@ -732,12 +778,17 @@ class CredentialManager:
         }
 
     def _enterprise_path_key(self) -> str:
-        """返回模型列表 endpoint 里的 enterprise 段：personal 或 enterpriseId。"""
+        """返回模型列表 endpoint 里的 enterprise 段：personal 或 enterpriseId。
+
+        注意：这里的 `personal` 是**路径段**（官方就是
+        `/console/enterprises/${enterpriseId || "personal"}/models`），
+        与 `is_enterprise()` 的判定无关 —— 哨兵值同样落到这个路径段。
+        """
         s = self._session()
         acct = s.get("account") or {}
-        if acct.get("type") == "personal":
+        if str(acct.get("type") or "").strip().lower() == "personal":
             return "personal"
-        eid = acct.get("enterpriseId")
+        eid = normalize_enterprise_id(acct.get("enterpriseId"))
         return eid if eid else "personal"
 
     @staticmethod

@@ -222,8 +222,11 @@ POST /api/models/sync?platform={storage_platform}
     "trae": {"added": 2, "updated": 2},
     "qoder": {"added": 1, "updated": 0}
   },
-  "problems": {                       // 未成功的平台
+  "problems": {                       // 未成功的平台（凭证/网络/配置）
     "unknown-platform": "平台配置错误"
+  },
+  "skipped": {                        // 没有 active 账号、本次跳过的平台（不算失败）
+    "loomy": "该平台没有可用（active）账号"
   }
 }
 ```
@@ -716,7 +719,7 @@ DeepSeek V4.1 Flash（2 个平台）
 6. **健康数据端点是 `GET /api/stats/model-health?hours=24`**（不是 `/api/models/model-health`）：TTFT = `ttfb_ms.p50`，成功率 = `success_rate`（0–1），请求数 = `requests`。健康接口失败不阻塞主表，只在表格上方给一条可重试提示。
 7. **聚合口径在后端 `admin/model_alias.canonical_key`**：前端用同方向复现——先抹掉倍率后缀 `(x2.0)` / `x2.0` 与标点，再按「上游展示名优先、上游 id 兜底」归一（`squashModelName` / `modelGroupKey`）。这样 Qoder 的 `dfmodel` 与 Loomy 的 `DeepSeek V4.1 Flash(x2.0)` 能和 `deepseek-v4.1-flash` 合成一行。
 8. **删除返回 `{id, model_id, ok}`**（不是 `{deleted:true}`）；删除按平台逐条发 `DELETE`，成功后提示删了几个平台配置。
-9. **`/api/models/sync` 的返回**含 `total_fetched / added / updated / total_in_db / enabled / platforms{} / problems{}`，页面用 `describeSyncResult` 把 `problems` 点名展示。
+9. **`/api/models/sync` 的返回**含 `total_fetched / added / updated / total_in_db / enabled / platforms{} / problems{} / skipped{}`：`problems` 是失败（凭证/网络/配置），`skipped` 是没有 active 账号、本次跳过的平台。页面用 `describeSyncResult` 点名展示 `problems`。
 
 ### 5. 四态与边界
 
@@ -727,7 +730,7 @@ DeepSeek V4.1 Flash（2 个平台）
 | 空 | 无筛选：「还没有模型配置。点『同步目录』从各平台上游拉取。」+ 主按钮；有筛选：「没有符合条件的模型」+「清除筛选」 |
 | 错误 | 无数据时 `ErrorBlock`（标题「加载模型失败：…」+ `detail` 展开 + 重试）；有数据时只 Toast，不清表格；健康接口单独降级 |
 | 搜索无结果 / 官方同显 | 空态文案区分；表格下脚注「官方目录共 N 个模型，本站已配置 M 个」 |
-| 账户禁用 / 无平台 | 空态直接引导「同步目录」，同步失败原因由 `problems` 透出（如「该平台没有可用（active）账号」） |
+| 账户禁用 / 无平台 | 空态直接引导「同步目录」，同步失败原因由 `problems` 透出；没有 active 账号的平台由 `skipped` 标记（不算失败） |
 | 平台切换 | `usePlatformStore().onChange` 订阅（健康数据按 `X-Platform` 收窄），`onBeforeUnmount` 取消订阅并 abort 在途请求；切换时清掉 `platform` 筛选避免停在旧平台 |
 
 ### 6. 路由 query 约定

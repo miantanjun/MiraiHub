@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 
 #: 需要从名字里剔除的噪音片段（全小写比较）
 NOISE_TOKENS = (
@@ -86,24 +87,53 @@ DISPLAY_NAMES = {
 }
 
 
+#: 计价后缀（`DeepSeek V4.1 Flash(x2.0)`）—— 编译一次。
+#:
+#: 之前这里写的是 `re.sub(r"...", "", text)` 的**字符串**模式：每次调用都要走
+#: `re._compile` 的缓存查找（还带一把全局锁）。`canonical_key()` 每轮要过
+#: 「别名表 × 每个名字」，`_model_catalog()` 又对 140+ 行各算 2~3 次 ——
+#: 2026-12-10 的事件循环卡死栈里就停在 `re._compile` 上。改成模块级编译。
+_PRICING_SUFFIX = re.compile(r"[（(]\s*[x×]\s*[\d.]+\s*[)）]")
+_NON_ALNUM = re.compile(r"[^a-z0-9]")
+
+
+@lru_cache(maxsize=8192)
 def _strip_noise(name: str) -> str:
+    """去掉计价后缀与厂商噪音（纯函数，缓存住：热路径上被调几十万次）。"""
     text = str(name or "").strip().lower()
     # 展示名里常带计价后缀（`DeepSeek V4.1 Flash(x2.0)`）：它不属于模型名，
     # 留着会把同一模型拆成两组。
-    text = re.sub(r"[（(]\s*[x×]\s*[\d.]+\s*[)）]", "", text)
+    text = _PRICING_SUFFIX.sub("", text)
     for token in NOISE_TOKENS:
         text = text.replace(token, "")
     return text.strip()
 
 
+@lru_cache(maxsize=8192)
 def _squash(name: str) -> str:
     """全小写 + 去所有非字母数字 + 版本号收敛。
 
     `DeepSeek-V4.1-Flash` -> `deepseekv41flash`
     """
-    text = re.sub(r"[^a-z0-9]", "", _strip_noise(name))
-    # v4.1 已被去点成 v41；再处理 v4-1 -> v41（去标点已覆盖）
-    return text
+    return _NON_ALNUM.sub("", _strip_noise(name))
+
+
+def _build_alias_index() -> dict[str, str]:
+    """把 `KNOWN_ALIASES` 摊平成 `{strip 后的名字: key}`（import 时建一次）。
+
+    `canonical_key()` 每轮要问「这个名字命中哪个人工别名」，原来是双重循环 +
+    每次重新 strip；摊平成 dict 后是 O(1) 查表。
+    """
+    index: dict[str, str] = {}
+    for key, names in KNOWN_ALIASES.items():
+        index.setdefault(_strip_noise(key), key)
+        for name in names:
+            index.setdefault(_strip_noise(name), key)
+    return index
+
+
+#: `{归一后的名字: 人工别名 key}`（只读；import 时构建）
+_ALIAS_INDEX = _build_alias_index()
 
 
 def model_display(upstream_metadata) -> str:
@@ -173,14 +203,10 @@ def canonical_key(model_id: str, display: str = "") -> str:
             keys.append("")
             continue
         lowered = _strip_noise(text)
-        matched = ""
-        for key, names in KNOWN_ALIASES.items():
-            for name in names:
-                if lowered == _strip_noise(name):
-                    matched = key
-                    break
-            if matched:
-                break
+        # 别名表在 import 时就摊平成一张 dict（见 `_ALIAS_INDEX`）：
+        # 原来这里是「for key, names in KNOWN_ALIASES / for name in names」的
+        # 双重循环，每次调用都把整张表重新 strip 一遍 —— 热路径上的纯浪费。
+        matched = _ALIAS_INDEX.get(lowered, "")
         keys.append(matched or _squash(text))
     from_id, from_display = keys[0], keys[1]
     # 命中人工别名表的一方优先（id 命中时用 id，展示名命中时用展示名）

@@ -146,6 +146,7 @@ class Lifecycle:
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._instance_id = _new_instance_id()
+        self._reset_generation = 0
         self._phase = PHASE_STARTING
         self._action: str | None = None
         self._operation_id: str | None = None
@@ -211,16 +212,21 @@ class Lifecycle:
 
     # -- 阶段 ---------------------------------------------------------------
 
-    def reset(self, *, instance_id: str | None = None) -> None:
+    def reset(self, *, instance_id: str | None = None,
+              _capture_readiness_token: bool = False) -> tuple[str, int] | None:
         """每次 lifespan 启动调用：换代、回 starting、清空操作与计数。
 
         代号来源优先级：显式参数 > 父进程注入的环境变量
         （WB_LIFECYCLE_INSTANCE_ID）> 自己随机。父进程注入这一档是为了让 worker 与
         控制通道对「这是哪一代」有唯一答案。
+        启动路径可在同一把锁内取得本次代次，默认仍返回 None。
         """
         with self._lock:
-            self._instance_id = str(instance_id) if instance_id else _adopted_instance_id()
+            self._reset_generation += 1
             self._phase = PHASE_STARTING
+            # 先封口：读取新代号失败时也不能保留上一代 ready。
+            self._sealed = True
+            self._instance_id = str(instance_id) if instance_id else _adopted_instance_id()
             self._action = None
             self._operation_id = None
             self._active = {"request": 0, "job": 0}
@@ -231,17 +237,33 @@ class Lifecycle:
             self._force_requested = False
             self._failed_reason = ""
             self._resumed = None
+            readiness_token = self._instance_id, self._reset_generation
             waiters = self._collect_waiters_locked()
         self._wake(waiters)
+        return readiness_token if _capture_readiness_token else None
 
-    def mark_ready(self) -> dict[str, Any]:
+    def _readiness_token(self) -> tuple[str, int]:
+        """进程内就绪工作绑定的代次；不加入公开快照。"""
+        with self._lock:
+            return self._instance_id, self._reset_generation
+
+    def _readiness_matches(self, token: tuple[str, int], *,
+                           phase: str = PHASE_STARTING) -> bool:
+        with self._lock:
+            return (token == (self._instance_id, self._reset_generation)
+                    and self._phase == phase and not self._sealed)
+
+    def mark_ready(self, *, expected_token: tuple[str, int] | None = None) -> dict[str, Any]:
         """starting -> ready；其它阶段调用只返回快照，不改变阶段。
 
         排空期间迟到的就绪信号（例如任务 2 里带超时的数据库就绪探测）必须
-        被忽略，否则准入会被重新打开。
+        被忽略，否则准入会被重新打开。带 token 的调用还必须属于本次 reset，
+        即使父进程重复注入同一个 instance_id，旧代工作也不能发布新代就绪。
         """
         with self._lock:
-            if self._phase == PHASE_STARTING and not self._sealed:
+            if (self._phase == PHASE_STARTING and not self._sealed
+                    and (expected_token is None or expected_token ==
+                         (self._instance_id, self._reset_generation))):
                 self._phase = PHASE_READY
             return self._snapshot_locked()
 
@@ -504,6 +526,8 @@ DRAIN_EXEMPTIONS: tuple[DrainExemption, ...] = (
                    "排空时由该生成循环自己检测 drain 后结束，不靠租约。"),
     DrainExemption(_READ, "/api/logs/usage/stream", False,
                    "用量观察流（SSE）：同上，属观察通道而非业务；排空时由生成循环主动收尾。"),
+    DrainExemption(_READ, "/api/xingchi/inflight/stream", False,
+                   "账号在途观察流（SSE）：不占业务租约，排空时由生成循环主动收尾。"),
     # ---- 静态页面与资源：排空期间前端还要靠它们渲染等待页 ----
     DrainExemption(_READ, "/admin", False,
                    "控制台文档导航（HTML 壳）：排空期间浏览器要能加载页面并在原位显示进度。"),

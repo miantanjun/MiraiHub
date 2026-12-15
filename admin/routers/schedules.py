@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from admin.db import get_db
 from admin.models import Schedule, SystemSetting
-from admin.scheduler import run_task, _dump_result, start_growth_plan
+from admin.scheduler import run_task, _dump_result, start_growth_plan, _next_task_run_at
 from admin.security import require_admin, clean_display_name
 from admin.schedule_timing import ScheduleTiming, timing_of, next_run_at, cycle_label, display_name
 
@@ -70,6 +70,7 @@ _TASK_FALLBACK_LABEL = {
     "xingchi_checkin": "每日签到领额度",
     "xingchi_reset_rounds": "清零本轮轮次计数",
     "xingchi_refresh_balance": "刷新剩余额度",
+    "xingchi_autofill": "边封边蹬（自动补号，维持可用数）",
     "trae_checkin": "签到领取积分",
     "qoder_checkin": "签到领取权益",
     "loomy_checkin": "签到领取每日积分（5000）",
@@ -467,7 +468,8 @@ def run_now(sid: int, _: bool = Depends(require_admin), db: Session = Depends(ge
         s.last_result = _dump_result(_run)
     s.last_run_at = now
     s.next_run_at = (now + timedelta(minutes=1) if s.task == "keepalive_tokens"
-                     and _run.get("retry_pending") else next_run_at(s, now))
+                     and _run.get("retry_pending") else _next_task_run_at(
+                         s, now, _run, completed_at=datetime.utcnow()))
     db.commit()
     return {"id": s.id, "result": _run}
 

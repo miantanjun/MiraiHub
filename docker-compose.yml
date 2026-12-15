@@ -33,8 +33,18 @@ services:
       ADMIN_LOG_REQUEST_PAYLOAD: ${ADMIN_LOG_REQUEST_PAYLOAD:-0}
       ADMIN_LOG_PAYLOAD_MAX_MB: ${ADMIN_LOG_PAYLOAD_MAX_MB:-8}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env.docker}
-      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?Set ADMIN_JWT_SECRET in .env.docker}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?缺 ADMIN_PASSWORD。先跑 python3 scripts/docker_env.py --write 生成 .env（会打印登录口令）}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?缺 ADMIN_JWT_SECRET（需 >=32 字节）。先跑 python3 scripts/docker_env.py --write}
+      # 2026-12-04 报障：`docker compose up` 之后容器两秒即退，日志只有
+      #   RuntimeError: 启动策略校验失败 APP_ENV=prod：
+      #     - JOIN_TICKET_SECRET 未配置或短于 32 字节
+      #     - ADMIN_CORS_ORIGINS 生产禁止 *
+      # 根因是 `.env` 照抄了 `.env.example` 的开发默认值。这两项以前只靠
+      # `env_file: .env` 静默透传，漏配时只有容器内的 traceback 可看；
+      # 现在显式声明：JOIN_TICKET_SECRET 漏了 compose 在**启动前**就停住并
+      # 给出修复命令，CORS 没配则退回到环回（不再是通配 `*`）。
+      JOIN_TICKET_SECRET: "${JOIN_TICKET_SECRET:?缺 JOIN_TICKET_SECRET（需 >=32 字节）。先跑 python3 scripts/docker_env.py --write}"
+      ADMIN_CORS_ORIGINS: "${ADMIN_CORS_ORIGINS:-http://127.0.0.1:8790,http://localhost:8790}"
       TZ: Asia/Shanghai
       # 请求体大小（2026-11-28 审查恢复兜底）：原来默认 0 = 公开 /v1 入口
       # 整段 body 读入内存无上限（记忆耗尽 DoS 面）。6 MiB 是 Marvis 体积

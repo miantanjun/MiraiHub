@@ -18,9 +18,9 @@ server.should_exit = True"握在自己手里：
 4. 退出码说明这次退出的性质：正常停止 0、受理的计划重启 75、其余异常沿用
    原错误码（Uvicorn 启动失败仍是 3）。
 
-没有任何"自动强退"秒表：等待多久由用户决定，只有明确确认的强制动作才会
-中断。父进程（桌面壳 / main.py 监督器）按退出码与 IPC 回执决定要不要开
-下一代。
+没有任何"自动强退"秒表。FORCE 目前仅投递取消意图，运行器仍需确认真实
+归零；业务中断与持有进程的父进程收尾另有各自合同。父进程（桌面壳 / main.py
+监督器）按退出码与 IPC 回执决定要不要开下一代。
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ import logging
 import os
 import secrets
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import uvicorn
@@ -93,6 +94,22 @@ def _default_lifecycle():
     return get_lifecycle()
 
 
+@dataclass(eq=False)
+class _DrainContext:
+    local: control.LocalControl
+    lifecycle: object
+    instance_id: str | None
+    operation_id: str
+    epoch: object = None
+    token: object = field(default_factory=object)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+    valid: bool = True
+    rearm: bool = False
+    failures: int = 0
+    last_failure: tuple[str, type, str] | None = None
+
+
 class ManagedWorker:
     """持有 uvicorn.Server 的运行器本体。"""
 
@@ -123,8 +140,9 @@ class ManagedWorker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._exit_action: str | None = None
         self._stop_requested = False
-        #: 正在观察的 operation_id。RESUME 撤销之后要为**下一次**操作重新武装，
-        #: 所以不能用"启动过就不再启动"的一次性布尔（否则撤销后再点停止/重启会挂住）。
+        #: 每次受理独有上下文；同字符串的后续操作也不能沿用旧观察结果。
+        self._drain_context: _DrainContext | None = None
+        self._drain_tasks: set[asyncio.Task] = set()
         self._watching_op: str | None = None
         self._watch_task: asyncio.Task | None = None
         self.drained = False
@@ -202,6 +220,12 @@ class ManagedWorker:
             if self.control_server is not None:
                 self.control_server.stop()
                 self.control_server = None
+            self._retire_drain(self._drain_context)
+            tasks = tuple(self._drain_tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             control.clear_local_control(self.local)
         return self._exit_code()
 
@@ -216,69 +240,261 @@ class ManagedWorker:
                 "或先实现该模块") from exc
 
     # -- 封口与排空 ---------------------------------------------------------
+    @staticmethod
+    def _current_instance(local, lifecycle) -> str | None:
+        # Lifecycle 的锁内属性不依赖 snapshot 的观测是否暂时失败。
+        # 兼容仅提供 snapshot 的实现，但不把 runner 的外部别名当权威代号。
+        instance = getattr(lifecycle, "instance_id", None)
+        if instance is None:
+            instance = local.current_instance_id()
+        return instance if isinstance(instance, str) and instance else None
+
+    def _owns_drain(self, ctx: _DrainContext) -> bool:
+        owned = (ctx.valid and self._drain_context is ctx
+                and self._drain_context.token is ctx.token
+                and self.local is ctx.local and self.lifecycle is ctx.lifecycle
+                and ctx.local.lifecycle is ctx.lifecycle)
+        if not owned:
+            return False
+        try:
+            generation = getattr(ctx.lifecycle, "_readiness_token", None)
+            epoch = generation() if callable(generation) else None
+            return (not callable(generation) or epoch is not None) and ctx.epoch == epoch
+        except Exception:  # noqa: BLE001 - 无法确认代次时不拥有退出权
+            return False
+
+    def _retire_drain(self, ctx: _DrainContext | None) -> None:
+        if ctx is None:
+            return
+        ctx.valid = False
+        ctx.rearm = False
+        ctx.changed.set()
+        if ctx.task is not None and not ctx.task.done():
+            ctx.task.cancel()
+        if self._drain_context is ctx:
+            self._drain_context = None
+            self._watch_task = None
+            self._watching_op = None
+
+    def _ensure_drain_task(self, ctx: _DrainContext) -> None:
+        if not self._owns_drain(ctx):
+            return
+        task = ctx.task
+        if task is not None and not task.done():
+            # 若此任务正处理取消，callback 的意图须保留到其子 waiter 收净。
+            ctx.rearm = True
+            return
+        ctx.rearm = False
+        task = asyncio.ensure_future(self._watch_drain(ctx))
+        ctx.task = task
+        self._watch_task = task
+        self._drain_tasks.add(task)
+        task.add_done_callback(lambda finished: self._drain_finished(ctx, finished))
+
+    def _drain_finished(self, ctx: _DrainContext, task: asyncio.Task) -> None:
+        self._drain_tasks.discard(task)
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                logger.error("排空观察任务异常结束，未授权停服",
+                             exc_info=(type(error), error, error.__traceback__))
+        if ctx.task is task and self._owns_drain(ctx):
+            self._watch_task = None
+            if task.cancelled() and ctx.rearm:
+                self._ensure_drain_task(ctx)
+
+    def _arm_drain(self, operation_id: str, instance_id: str | None):
+        local, lifecycle = self.local, self.lifecycle
+        if (local is None or lifecycle is None or local.lifecycle is not lifecycle
+                or local.operation_id() != operation_id):
+            return None
+        try:
+            generation = getattr(lifecycle, "_readiness_token", None)
+            epoch = generation() if callable(generation) else None
+            if callable(generation) and epoch is None:
+                raise RuntimeError("排空代次未知")
+        except Exception:  # noqa: BLE001
+            self._retire_drain(self._drain_context)
+            logger.exception("受理排空时未能确认代次，保持封口")
+            return None
+        ctx = self._drain_context
+        if not (ctx is not None and self._owns_drain(ctx)
+                and ctx.operation_id == operation_id and ctx.instance_id == instance_id):
+            self._retire_drain(ctx)
+            ctx = _DrainContext(local, lifecycle, instance_id, operation_id, epoch=epoch)
+            self._drain_context = ctx
+            self._watching_op = operation_id
+            self.drained = False
+        ctx.changed.set()
+        self._ensure_drain_task(ctx)
+        return ctx
+
     def _on_sealed(self, action: str, operation_id: str, source: str) -> None:
         """受理成功（已封口）：在同一个事件循环里开始观察排空。"""
+        local, lifecycle = self.local, self.lifecycle
+        if local is None or local.effective_action() != action:
+            return
+        try:
+            instance = self._current_instance(local, lifecycle)
+        except Exception:  # noqa: BLE001 - 无身份只可保持观察，不能授权退出
+            logger.exception("受理排空时未能确认代号，保持封口")
+            instance = None
+        if self._arm_drain(operation_id, instance) is None:
+            return
         self._exit_action = action
         logger.warning("已受理排空动作 action=%s operation_id=%s source=%s",
                        action, operation_id, source)
-        live = self._watch_task is not None and not self._watch_task.done()
-        if live and self._watching_op == operation_id:
-            # 同一次操作（含 upgrade_hold → stop 提交）：观察者已经在等它。
-            return
-        self._watching_op = operation_id
-        self._watch_task = asyncio.ensure_future(self._watch_drain())
 
-    async def _watch_drain(self) -> None:
-        """等真实计数归零；预排空（upgrade_hold）归零后继续等着被提交或撤销。"""
-        lifecycle = self.lifecycle
-        local = self.local
+    def _drain_state(self, ctx: _DrainContext):
+        if not self._owns_drain(ctx) or ctx.local.operation_id() != ctx.operation_id:
+            return None
+        if ctx.instance_id is None:
+            raise RuntimeError("排空代号未知")
+        if self._current_instance(ctx.local, ctx.lifecycle) != ctx.instance_id:
+            return None
+        snapshot = ctx.lifecycle.snapshot()
+        if not isinstance(snapshot, dict):
+            raise RuntimeError("排空快照不可判别")
+        if (snapshot.get("instance_id") != ctx.instance_id
+                or snapshot.get("operation_id") != ctx.operation_id):
+            raise RuntimeError("排空快照身份不可确认")
+        action = ctx.local.effective_action()
+        if action not in ("upgrade_hold", "stop", "restart", "update"):
+            raise RuntimeError("排空动作不可判别")
+        if (snapshot.get("action") != action
+                and not (snapshot.get("action") == "upgrade_hold" and action == "stop")):
+            raise RuntimeError("排空动作不一致")
+        if (snapshot.get("phase") not in ("draining", "stopping")
+                or (action == "upgrade_hold" and snapshot.get("phase") != "draining")):
+            raise RuntimeError("排空阶段不可判别")
+        return action, snapshot
+
+    @staticmethod
+    def _require_zero(snapshot) -> None:
+        values = (snapshot.get("active_requests"), snapshot.get("active_jobs"))
+        if not all(type(value) is int and value == 0 for value in values):
+            raise RuntimeError("排空计数尚未确认双零")
+
+    async def _wait_drain_or_change(self, ctx: _DrainContext, awaitable) -> bool:
+        waiter = asyncio.ensure_future(awaitable)
+        changed = asyncio.ensure_future(ctx.changed.wait())
         try:
-            while True:
-                action = local.effective_action() if local is not None else None
-                await lifecycle.wait_empty()
-                self.drained = True
-                if action != "upgrade_hold":
-                    break
-                # 预排空：保持可查询，等发布方"提交停机"或"撤销"。
-                committed = asyncio.ensure_future(local.committed.wait())
-                resumed = asyncio.ensure_future(local.resumed.wait())
-                try:
-                    await asyncio.wait([committed, resumed],
-                                       return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for waiter in (committed, resumed):
-                        if not waiter.done():
-                            waiter.cancel()
-                if local.resumed.is_set():
-                    logger.info("预排空被撤销，恢复接单")
-                    return
-                # 已提交：对外动作变更为 stop，回到循环按零计数收尾。
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - 观测失败不能把退出流程卡死
-            logger.exception("等待排空时出错，按已受理的动作继续")
-        # 归零且确定要停：进入 stopping（父进程/壳据此显示"正在关闭服务"）。
-        # 关闭钩子可能还要跑一会儿（刷盘、flush 审计），阶段必须停在 stopping。
-        mark_stopping = getattr(lifecycle, "mark_stopping", None)
-        if callable(mark_stopping):
+            done, _ = await asyncio.wait((waiter, changed),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if changed in done:
+                return False
+            await waiter
+            return True
+        finally:
+            for child in (waiter, changed):
+                if not child.done():
+                    child.cancel()
+            await asyncio.gather(waiter, changed, return_exceptions=True)
+
+    async def _watch_drain(self, ctx: _DrainContext) -> None:
+        """wait 成功和当前严格零缺一不可；故障保持封口并允许后续控制唤醒。"""
+        while self._owns_drain(ctx):
+            # 先清通知，再读取当前状态，避免吞掉读状态之后到达的 commit/force。
+            ctx.changed.clear()
+            stage = "snapshot"
             try:
-                mark_stopping()
-            except Exception:  # noqa: BLE001 - 阶段标记失败不能拦住退出流程
-                logger.exception("mark_stopping 失败（忽略）")
-        # 先把原 HTTP 重启响应发出去（若有），再停服；Uvicorn 之后还会
-        # 正常等待当前 ASGI task 结束，因此响应一定写得完。
-        if self.local is not None:
-            await self.local.wait_response_gate()
-        action = local.effective_action() if local is not None else self._exit_action
-        self._exit_action = action
-        # 归零之后才允许停服：此刻不再有在途业务。
-        self.server.should_exit = True
+                if self._drain_state(ctx) is None:
+                    return
+                stage = "wait_empty"
+                complete = await self._wait_drain_or_change(ctx, ctx.lifecycle.wait_empty())
+                state = self._drain_state(ctx)
+                if state is None:
+                    return
+                if not complete:
+                    continue
+                stage = "snapshot"
+                action, snapshot = state
+                self._require_zero(snapshot)
+                self.drained = True
+                if action == "upgrade_hold":
+                    ctx.failures = 0
+                    ctx.last_failure = None
+                    # 不使用 LocalControl 跨操作共享的 committed/resumed Event。
+                    await ctx.changed.wait()
+                    continue
+                # 最终动作/身份/计数均来自当前上下文，才允许进入原 stopping 顺序。
+                state = self._drain_state(ctx)
+                if state is None:
+                    return
+                self._require_zero(state[1])
+                if state[0] not in ("stop", "restart", "update"):
+                    continue
+                mark_stopping = getattr(ctx.lifecycle, "mark_stopping", None)
+                if callable(mark_stopping):
+                    try:
+                        mark_stopping()
+                    except Exception:  # noqa: BLE001 - 保留阶段标记的兼容行为
+                        logger.exception("mark_stopping 失败（忽略）")
+                state = self._drain_state(ctx)
+                if state is None:
+                    return
+                self._require_zero(state[1])
+                stage = "response_gate"
+                complete = await self._wait_drain_or_change(ctx, ctx.local.wait_response_gate())
+                state = self._drain_state(ctx)
+                if state is None:
+                    return
+                if not complete:
+                    continue
+                stage = "snapshot"
+                action, snapshot = state
+                self._require_zero(snapshot)
+                if action not in ("stop", "restart", "update"):
+                    continue
+                self._exit_action = action
+                self.server.should_exit = True
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 观测失败不是停服授权
+                if not self._owns_drain(ctx):
+                    return
+                self.drained = False
+                failure = (stage, type(exc), str(exc))
+                if ctx.last_failure != failure:
+                    logger.warning("排空观测失败，尚未确认归零（%s）；保持封口并重试",
+                                   stage, exc_info=True)
+                    ctx.last_failure = failure
+                delay = (0.5, 1.0, 2.0, 5.0)[min(ctx.failures, 3)]
+                ctx.failures += 1
+                await self._wait_drain_or_change(ctx, asyncio.sleep(delay))
 
     def _on_force(self, operation_id: str, instance_id: str, first: bool) -> None:
-        logger.warning("受理强制结束 operation_id=%s instance_id=%s first=%s",
+        local, lifecycle = self.local, self.lifecycle
+        if local is None or local.operation_id() != operation_id:
+            return
+        try:
+            current = self._current_instance(local, lifecycle)
+        except Exception:  # noqa: BLE001
+            logger.exception("强制取消回调未能确认当前代，保持封口")
+            return
+        if current is None or instance_id != current:
+            return
+        # F0：保留取消意图并唤醒/确保观察者，不绕过零证明，不隐式提交 hold。
+        self._arm_drain(operation_id, current)
+        logger.warning("受理强制取消意图，仍需确认排空 operation_id=%s instance_id=%s first=%s",
                        operation_id, instance_id, first)
 
     def _on_resume(self, operation_id: str, instance_id: str) -> None:
+        ctx = self._drain_context
+        if ctx is None or not self._owns_drain(ctx) or ctx.operation_id != operation_id:
+            return
+        try:
+            current = self._current_instance(ctx.local, ctx.lifecycle)
+        except Exception:  # noqa: BLE001
+            logger.exception("撤销回调未能确认当前代，等待观察者重验")
+            return
+        if (current != ctx.instance_id
+                or (instance_id or current) not in (current, ctx.local.instance_id)):
+            return
+        self._retire_drain(ctx)
+        self.drained = False
+        self._exit_action = None
         logger.warning("预排空已撤销 operation_id=%s instance_id=%s",
                        operation_id, instance_id)
 
@@ -310,6 +526,7 @@ class ManagedWorker:
     async def _stop_intent(self, signum: int) -> None:
         local = self.local
         if local is None:
+            self._stop_requested = False
             return
         snapshot = local.snapshot()
         if snapshot.get("operation_id"):
@@ -319,9 +536,9 @@ class ManagedWorker:
         receipt = local.begin("stop", "signal-" + secrets.token_hex(8), None, source="signal")
         if not receipt.get("ok"):
             logger.warning("信号 stop 未获受理：%s", receipt.get("reason"))
-            # 无法通过 lifecycle 封口时至少让 Uvicorn 走正常关闭流程。
-            self._exit_action = "stop"
-            self.server.should_exit = True
+            # 没有受理任何操作才允许下一次人工信号重试；不自动强退或循环重试。
+            if not local.snapshot().get("operation_id"):
+                self._stop_requested = False
 
     # -- 退出码 -------------------------------------------------------------
     def _exit_code(self) -> int:

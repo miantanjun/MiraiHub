@@ -217,16 +217,10 @@ const diagKv = computed(() => {
 const stageMax = computed(() => Math.max(1, ...(diag.value?.stages || []).map((stage) => stage.ms)))
 const showDiagnostics = computed(() => failed.value || Boolean(diag.value && (diag.value.attempts.length || diag.value.stages.length)))
 
-/** UA 常驻记录 —— 不用开「记录请求详情」也能直接看到是哪个客户端。 */
-const clientUa = computed(() => {
-  const headers = capture.value?.ingress.headers || {}
-  return headers['user-agent'] || headers['User-Agent'] || ''
-})
-
 const infoKv = computed(() => {
   const item = view.value
   if (!item) return []
-  const rows: Array<{ label: string; value: string | number | null | undefined; mono?: boolean; copy?: boolean }> = [
+  return [
     { label: t('page.logs.detail.requestId'), value: item.id, mono: true, copy: true },
     { label: t('page.logs.detail.platform'), value: item.platform ? props.platformLabel(item.platform) : FMT_EMPTY },
     { label: t('page.logs.detail.account'), value: item.account_name || FMT_EMPTY },
@@ -241,18 +235,11 @@ const infoKv = computed(() => {
     { label: t('page.logs.detail.clientIp'), value: item.client_ip || FMT_EMPTY, mono: true },
     { label: t('page.logs.detail.seq'), value: item.seq ?? FMT_EMPTY },
   ]
-  // UA 常驻记录：不用开「记录请求详情」也能直接看到是哪个客户端打进来的。
-  if (clientUa.value) rows.push({ label: t('page.logs.detail.userAgent'), value: clientUa.value, mono: true })
-  return rows
 })
 
 const ingressCost = computed(() => {
   const c = capture.value
   if (!c) return ''
-  // 信封层常驻、正文按需：开关关着时 `body_bytes` 根本没有，别显示成 0 字节。
-  if (c.ingress.body_bytes === undefined || c.ingress.body_bytes === null) {
-    return t('page.logs.detail.bodyOff')
-  }
   return (
     t('page.logs.detail.ingressCost', {
       cached: fmtInt(Number(c.ingress.body_cached_bytes || 0)),
@@ -422,7 +409,7 @@ async function downloadCapture(): Promise<void> {
           <p class="ld-subhead">{{ t('page.logs.detail.ingressLine', { value: ingressLabel }) }}</p>
           <CodeBlock v-if="ingressText" :code="ingressText" language="http" max-height="320px" />
           <div class="ld-actions">
-            <Btn v-if="!ingressText && capture.ingress.body_bytes" variant="quiet" size="sm" @click="loadIngress(0)">
+            <Btn v-if="!ingressText" variant="quiet" size="sm" @click="loadIngress(0)">
               {{ t('page.logs.detail.expandIngress') }}
             </Btn>
             <Btn v-if="ingressPage?.has_more" variant="quiet" size="sm" @click="loadIngress(ingressPage?.next_offset || 0)">
@@ -442,7 +429,7 @@ async function downloadCapture(): Promise<void> {
             <CodeBlock v-if="upstreamBodies[index]?.text" :code="upstreamBodies[index].text" language="http" max-height="240px" />
             <div class="ld-actions">
               <Btn
-                v-if="!upstreamBodies[index]?.text && attempt.body_available"
+                v-if="!upstreamBodies[index]?.text"
                 variant="quiet"
                 size="sm"
                 :loading="upstreamBodies[index]?.loading"

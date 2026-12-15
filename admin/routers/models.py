@@ -1270,10 +1270,34 @@ def _catalog_for_platform(db, storage: str) -> dict:
     rows = query.all()
     if not rows:
         return {"models": [], "official": [], "platform": storage,
+                "no_accounts": True,
                 "reason": "该平台没有可用（active）账号"}
 
     if storage not in ("", registry.DEFAULT_PLATFORM):
         # 非默认平台：直接问平台网关，**不占号**（避免与它内部的选号自锁）。
+        #
+        # ⚠️ 星驰是「按 key 分组」的特例：GPT 组的 key 只出 gpt-6.1-sol，
+        # Claude 组的 key 只出 claude-opus-*，组内模型不重叠。只问 rows[0]
+        # 会永远漏掉另一组（实测同步 fetched=1、Claude 三个模型进不了目录）。
+        # 这里对星驰遍历全部账号按 id 合并，其它平台保持原行为（只问一个）。
+        if storage == "xingchi":
+            merged: dict = {"models": [], "official": [], "platform": storage}
+            problems: list[str] = []
+            for acc in rows:
+                try:
+                    one = _catalog_of(acc, storage, db)
+                except Exception as error:  # noqa: BLE001
+                    db.rollback()
+                    problems.append("%s: %s" % (acc.id, str(error)[:100]))
+                    continue
+                merged["models"].extend(one.get("models") or [])
+                merged["official"].extend(one.get("official") or [])
+                for k, v in (one.items() if isinstance(one, dict) else []):
+                    if k not in merged:
+                        merged[k] = v
+            if not merged["models"]:
+                merged["reason"] = "；".join(problems) or "所有星驰 key 都没返回模型"
+            return merged
         try:
             catalog = _catalog_of(rows[0], storage, db)
         except Exception as error:  # noqa: BLE001
@@ -1349,9 +1373,14 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
     `platform` 非空：只取这一个落库平台（前端按平台同步时用）。
     `platform` 为空：**遍历所有平台**，每个平台各拉一份并合并。
 
-    返回形状统一为 `{"bundles": [每平台一份], "problems": {平台: 原因}}`。
+    返回形状统一为 `{"bundles": [每平台一份], "problems": {平台: 原因},
+    "skipped": {平台: 原因}}`。
     `bundles` 才是 `_sync_models_locked` 真正消费的字段；
     `models` / `official` 是各平台合并后的扁平清单（兼容旧调用方）。
+
+    `problems` 只放**真失败**（凭证坏了 / 主机不可达 / 平台配置错误）。
+    没有 active 账号的平台归入 `skipped`：那是「无需同步」，让同步结果
+    报成失败会把真正的失败淹掉。
 
     `account_id` 非空时保持原语义：只按这一个账号取（手工排障用）。
     """
@@ -1369,18 +1398,22 @@ def _fetch_catalog(db, account_id=None, platform: str = "") -> dict:
     targets = [platform] if platform else _catalog_platforms(db)
     bundles: list[dict] = []
     problems: dict[str, str] = {}
+    skipped: dict[str, str] = {}
     for storage in targets:
         got = _catalog_for_platform(db, storage)
         if got.get("models"):
             bundles.append(got)
+        elif got.get("no_accounts"):
+            skipped[storage] = str(got.get("reason") or "该平台没有可用账号")[:200]
         else:
             problems[storage] = str(got.get("reason") or "未返回模型")[:200]
     if not bundles:
+        reasons = {**problems, **skipped}
         raise HTTPException(
             status_code=502,
             detail="所有平台都没取到模型目录：" + "；".join(
-                "%s=%s" % (k, v) for k, v in problems.items())[:400])
-    return {"bundles": bundles, "problems": problems,
+                "%s=%s" % (k, v) for k, v in reasons.items())[:400])
+    return {"bundles": bundles, "problems": problems, "skipped": skipped,
             "models": [m for b in bundles for m in (b.get("models") or [])],
             "official": [m for b in bundles for m in (b.get("official") or [])]}
 

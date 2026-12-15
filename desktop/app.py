@@ -723,6 +723,13 @@ class DesktopAPI:
         self._accepting = True
         self._closing = threading.Event()
         self._monitor_stop = threading.Event()
+        #: 「更新下载线程是否还在跑」。空闲时是 set 状态。
+        #:
+        #: 为什么需要它：`_download_worker` 以前是**守护线程**，用户关掉窗口
+        #: 直接 quit，进程一退这条线就被砍 —— 下载停在半路，下次还要从头下。
+        #: 现在关窗先等它下完（见 `_finish_pending_update`），下完直接转安装重启。
+        self._update_download_done = threading.Event()
+        self._update_download_done.set()
         # -- 可替换协作者（测试用 fake Popen / 窗口 / 托盘 / 事件闩） --------
         self._spawn = spawn or self._spawn_backend
         self._owner_factory = owner_factory or self._make_owner
@@ -986,6 +993,10 @@ class DesktopAPI:
     def _op_quit(self):
         with self._cond:
             self._want_quit = True
+        # 更新下载还在跑 → 先等它下完，再按「安装并重启」收尾，而不是退出。
+        if self._finish_pending_update():
+            self._op_update()
+            return
         if self.current_generation is None:
             # 已停止时退出：直接收壳。
             self._complete_quit()
@@ -1011,9 +1022,14 @@ class DesktopAPI:
         with self._cond:
             self._installer_launched = False
             self._install_failed = False
-        code = self._shutdown("update")
-        if code is None:
-            return
+        if self.current_generation is not None:
+            code = self._shutdown("update")
+            if code is None:
+                return
+        # 服务早就不在了（用户先点过「停止」/ 关窗时已经退出）：直接进安装。
+        # 旧代码在这里无条件 `if code is None: return`，而 `_shutdown` 在没有
+        # generation 时**恒返回 None** —— 于是「服务已停止 + 点安装更新」永远
+        # 装不上，界面上什么都不发生。
         self._run_installer()
 
     # -- 收尾 --------------------------------------------------------------
@@ -2023,7 +2039,11 @@ class DesktopAPI:
         if not self.update_lock.acquire(blocking=False):
             return {"error": "更新下载正在进行"}
         self.update_state = {"busy": True, "message": "正在下载更新…", "ready": False}
-        threading.Thread(target=self._download_worker, args=(release_id,), daemon=True).start()
+        self._update_download_done.clear()
+        # **非守护线程**：即使用户走到「关窗/退出」这条路，解释器也会等它写完
+        # 才结束进程 —— 半截安装包比不更新更糟（下次还要从头下）。
+        threading.Thread(target=self._download_worker, args=(release_id,),
+                         name="desktop-update", daemon=False).start()
         return {"ok": True}
 
     def _download_worker(self, release_id):
@@ -2038,6 +2058,46 @@ class DesktopAPI:
             logging.exception("Update download failed")
         finally:
             self.update_lock.release()
+            self._update_download_done.set()
+
+    #: 关窗时等「正在下载的更新」下完的上限（秒）。超过就按普通退出处理。
+    #:
+    #: 取 10 分钟的依据：60MB 的安装包在 100KB/s 的窄带上约 10 分钟能下完；
+    #: 再慢的话「关窗卡住十分钟」比「这次不更新」更让人难受。
+    UPDATE_DOWNLOAD_WAIT = 600.0
+
+    def _finish_pending_update(self) -> bool:
+        """关窗/退出时：如果正在下载更新，先等它下完，再由调用方转安装。
+
+        返回 True 表示「现在有一次可安装的更新」，调用方应该走 `_shutdown("update")`
+        + 安装器（安装器负责重启到新版本），而不是 quit。
+
+        为什么改这里：用户原话「之前更新还能后台更新下载，怎么现在关掉之后就不
+        更新下载了」。旧逻辑是 `_op_quit` 直接排空退出，而下载是守护线程 ——
+        进程一退，安装包就停在半路，下次还得从头下。
+        """
+        if not self.update_lock.locked():
+            # 没有下载在跑：看看是不是「已经下完、等用户点安装」。
+            return bool(self.update_file and self.update_state.get("ready"))
+        try:
+            self.tray.notify("正在完成更新下载：下载结束后会自动安装并重启，请稍候…")
+        except Exception:  # noqa: BLE001 - 托盘不可用不影响下载
+            logger.debug("托盘提示失败", exc_info=True)
+        self.message = "正在完成更新下载…"
+        self.detail = "下载结束后会自动安装并重启到新版本。"
+        deadline = time.monotonic() + self.UPDATE_DOWNLOAD_WAIT
+        while time.monotonic() < deadline:
+            if self._update_download_done.wait(0.5):
+                break
+        ready = bool(self.update_file and self.update_state.get("ready"))
+        if not ready:
+            # 没下成（断网/校验失败）：说清原因，别装作更新成功了。
+            reason = str(self.update_state.get("message") or "下载未完成")
+            try:
+                self.tray.notify("更新没有完成，仍按原版本退出：%s" % reason)
+            except Exception:  # noqa: BLE001
+                pass
+        return ready
 
 
 def run(tray_mode: bool = False):

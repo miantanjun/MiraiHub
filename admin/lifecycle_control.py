@@ -314,6 +314,70 @@ def _error_reply(reason: str, message: str = "", snapshot: dict | None = None) -
 # worker 侧：LocalControl（HTTP 路由与 IPC 共用的同一套判定）
 # ---------------------------------------------------------------------------
 
+_RESTART_RESPONSE_SCOPE = "_managed_restart_response"
+
+
+class _ResponseGate:
+    def __init__(self, local, operation_id, instance_id, *, legacy):
+        self.local = local
+        self.lifecycle = local.lifecycle
+        self.operation_id = operation_id
+        self.instance_id = instance_id
+        self.legacy = legacy
+        # 同一实例字符串也可能被 reset 复用，不能只比较公开代号。
+        generation = getattr(self.lifecycle, "_readiness_token", None)
+        self.generation = generation() if callable(generation) else None
+        self.event = asyncio.Event()
+        self.released = False
+        self.sent = False
+
+
+class _RestartResponse:
+    """仅首个新受理请求持有释放权，不进入公开响应。"""
+    def __init__(self):
+        self.local = None
+        self.token = None
+        self.finished = False
+
+    def bind(self, local, token):
+        if self.token is not None or self.finished:
+            raise RuntimeError("Restart response already bound")
+        self.local, self.token = local, token
+
+    def finish(self, *, sent=False):
+        if not self.finished:
+            self.finished = True
+            if self.local is not None:
+                self.local.release_response_gate(self.token, sent=sent)
+
+
+class RestartResponseGateMiddleware:
+    """在压缩和 BaseHTTPMiddleware 外侧观察最终 ASGI send。"""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope.get("type") != "http" or scope.get("method") != "POST"
+                or scope.get("path", "").rstrip("/") != "/api/maintenance/restart"):
+            return await self.app(scope, receive, send)
+        holder = _RestartResponse()
+        scope[_RESTART_RESPONSE_SCOPE] = holder
+
+        async def observed_send(message):
+            await send(message)
+            if (message.get("type") == "http.response.body"
+                    and not message.get("more_body", False)):
+                holder.finish(sent=True)
+
+        try:
+            await self.app(scope, receive, observed_send)
+        finally:
+            # 未交付最终 body 的异常/取消也收净 holder，但不伪造已发送。
+            holder.finish()
+            if scope.get(_RESTART_RESPONSE_SCOPE) is holder:
+                scope.pop(_RESTART_RESPONSE_SCOPE, None)
+
+
 class LocalControl:
     """进程内的权威状态机：Web 重启、父进程 BEGIN/FORCE/RESUME 都走这里。
 
@@ -338,8 +402,7 @@ class LocalControl:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sealed = asyncio.Event()
-        self._response_gate = asyncio.Event()
-        self._gate_armed = False
+        self._response_gate: _ResponseGate | None = None
         self._committed = asyncio.Event()
         self._resumed = asyncio.Event()
         self._op_action: str | None = None
@@ -714,22 +777,67 @@ class LocalControl:
         return self._thickened(receipt)
 
     # -- HTTP 重启响应的发送闸门 -------------------------------------------
-    def arm_response_gate(self) -> None:
-        """受理走 HTTP 时，排空完成后要等原响应真正写出去再停服。"""
-        self._gate_armed = True
-        self._response_gate.clear()
+    def arm_response_gate(self, operation_id: str | None = None,
+                          instance_id: str | None = None) -> _ResponseGate:
+        """为本次受理建立独有 gate；旧 waiter 唤醒后必须重验当前 gate。"""
+        token = _ResponseGate(self, operation_id or self._op_id,
+                              instance_id or self.current_instance_id(),
+                              legacy=operation_id is None and instance_id is None)
+        previous = self._response_gate
+        self._response_gate = token
+        if previous is not None:
+            previous.event.set()
+        return token
 
-    def release_response_gate(self) -> None:
-        """响应已发出，或请求方断线（finally 路径）——解除等待，幂等。"""
-        if not self._gate_armed:
-            return
-        self._gate_armed = False
-        self._response_gate.set()
+    def release_response_gate(self, token: _ResponseGate | None = None, *,
+                              sent: bool = False) -> bool:
+        """只释放当前 token；旧响应与重复请求没有新操作的释放权。"""
+        if token is None:
+            token = self._response_gate
+            if token is not None and not token.legacy:
+                return False
+        if (token is None or token is not self._response_gate or token.local is not self
+                or token.lifecycle is not self.lifecycle or token.released):
+            return False
+        try:
+            generation = getattr(self.lifecycle, "_readiness_token", None)
+            current_generation = generation() if callable(generation) else None
+            current_instance = self.current_instance_id()
+        except Exception:  # noqa: BLE001 - 清理不能覆盖原响应的异常/取消
+            self._retire_response_gate()
+            return False
+        if (token.instance_id != current_instance
+                or token.generation != current_generation
+                or (self._op_id is not None and token.operation_id is not None
+                    and token.operation_id != self._op_id)):
+            self._retire_response_gate()
+            return False
+        token.released = True
+        token.sent = bool(sent)
+        token.event.set()
+        return True
+
+    def _retire_response_gate(self) -> None:
+        token, self._response_gate = self._response_gate, None
+        if token is not None:
+            token.event.set()
 
     async def wait_response_gate(self) -> None:
-        if not self._gate_armed:
-            return
-        await self._response_gate.wait()
+        while True:
+            token = self._response_gate
+            if token is None:
+                return
+            generation = getattr(self.lifecycle, "_readiness_token", None)
+            current_generation = generation() if callable(generation) else None
+            if (token.lifecycle is not self.lifecycle
+                    or token.instance_id != self.current_instance_id()
+                    or token.generation != current_generation
+                    or (token.operation_id is not None and token.operation_id != self._op_id)):
+                self._retire_response_gate()
+                return
+            if token.released:
+                return
+            await token.event.wait()
 
     # -- IPC 投递 -----------------------------------------------------------
     def dispatch(self, message: dict) -> dict:
@@ -823,6 +931,8 @@ _LOCAL_LOCK = threading.Lock()
 def set_local_control(control: LocalControl | None) -> None:
     global _LOCAL
     with _LOCAL_LOCK:
+        if _LOCAL is not None and _LOCAL is not control:
+            _LOCAL._retire_response_gate()
         _LOCAL = control
 
 
@@ -835,6 +945,8 @@ def clear_local_control(control: LocalControl | None = None) -> None:
     global _LOCAL
     with _LOCAL_LOCK:
         if control is None or _LOCAL is control:
+            if _LOCAL is not None:
+                _LOCAL._retire_response_gate()
             _LOCAL = None
 
 

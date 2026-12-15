@@ -44,6 +44,13 @@ PRIMARY_GROUPS = ("solo_agent", "agent", "solo_coder", "solo_agent_lite")
 CUSTOM_PREFIX = "custom_"
 
 
+def is_solo_group(groups) -> bool:
+    """这个模型是否**只能**走 SOLO 通道（判据实现在 `core/catalog.py`）。"""
+    from admin.platform.trae.core import catalog as trae_catalog
+
+    return trae_catalog.is_solo_groups(groups)
+
+
 def appdata_dir() -> str:
     return (os.environ.get("APPDATA")
             or os.path.join(os.path.expanduser("~"), "AppData", "Roaming"))
@@ -182,6 +189,14 @@ def read_models(realm: str) -> dict:
 
     merged: dict[str, dict] = {}
     groups_found: dict[str, int] = {}
+    #: 模型名 -> 它出现过的全部分组。
+    #:
+    #: **必须跨分组累积**：`merged` 只保留「元数据最全的那一份」，但
+    #: 「这个模型属于哪条通道」要看它出现过的所有分组 —— 新模型（例如
+    #: `Kuka-T`）往往只在 `solo_agent` 里出现、`chat_v3` 里没有，丢掉
+    #: 分组信息就只能靠手写名单判断通道，于是新模型永远被当成老端点模型
+    #: 去打 `llm_raw_chat`，被上游回 4023「模型不存在」。
+    seen_groups: dict[str, set[str]] = {}
     for _key, raw in rows:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
@@ -201,6 +216,7 @@ def read_models(realm: str) -> dict:
                 name = str(model.get("name") or "").strip()
                 if not name or name.lower().startswith(CUSTOM_PREFIX):
                     continue
+                seen_groups.setdefault(name, set()).add(str(group))
                 # 同一模型可能出现在多个分组，取「上下文/最大输出」信息最全的那份
                 previous = merged.get(name)
                 if previous is None:
@@ -216,6 +232,7 @@ def read_models(realm: str) -> dict:
     models = []
     for name, model in merged.items():
         identity = _identity_list_of(model)
+        groups = sorted(seen_groups.get(name) or ())
         models.append({
             "name": name,
             "upstream": name,
@@ -226,6 +243,8 @@ def read_models(realm: str) -> dict:
             "multimodal": bool(model.get("multimodal")),
             "chat": bool(model.get("chat", True)),
             "realm": realm,
+            "groups": groups,
+            "solo": is_solo_group(groups),
             "identity_list": identity,
             # 免费账号是否可用。判据见 FREE_IDENTITY 的注释。
             "free": is_free_model(identity),

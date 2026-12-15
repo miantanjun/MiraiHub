@@ -78,12 +78,34 @@ def _enabled_now() -> bool:
 
 
 def _prune():
+    """删掉已过期条目。
+
+    ## 为什么可以在第一个未过期条目处停下（2026-12-09）
+
+    原来每次都 `list(_entries.items())` 全表遍历 —— 2000 条就是每次读元数据
+    扫 2000 行（实测 184.8 µs/次），而真正过期的往往只有 0~2 条。
+
+    可以提前停的依据是一条**不变量**：
+
+        TTL 是固定常量（`TTL_SECONDS`），写入时刻来自单调时钟
+        `time.monotonic()`，而 `OrderedDict` 的顺序就是写入顺序
+        （重复写同一个 log_id 走 `pop` + 重新 `__setitem__`，
+        同样落到队尾）。因此 `expires_i = t_i + T` 随 i 单调不减 ——
+        **第一个未过期项之后不可能再有过期项**。
+
+    这条不变量由 `tests/test_payload_cache.py::test_prune_stops_at_first_live_entry`
+    与「过期/替换/重写」三个用例钉住；破坏它会让日志详情页读到已删除的正文，
+    而不是让它变慢。
+    """
     global _bytes
     now = time.monotonic()
-    for key, (expires, _, size) in list(_entries.items()):
-        if expires <= now:
-            _bytes -= size
-            del _entries[key]
+    while _entries:
+        key = next(iter(_entries))
+        expires, _, size = _entries[key]
+        if expires > now:
+            break
+        _bytes -= size
+        del _entries[key]
 
 
 def body_max_bytes() -> int:
@@ -128,11 +150,18 @@ def configure(enabled):
 
 
 def clear():
+    """清空缓存。**同时推进代次并清掉中转区**。
+
+    中转区（`_detached`）里躺的是「请求已释放、记账还没落地」的捕获数据。
+    如果只清 `_entries`，那些旧正文会在几毫秒后由迟到的 `store()` 重新写回
+    —— 用户点完「清空缓存」，刷新一下又看见旧请求，怎么看都像没清掉。
+    """
     global _bytes, _generation
     with _lock:
         _entries.clear()
         _bytes = 0
         _generation += 1
+        _detached.clear()
     return status()
 
 
@@ -254,11 +283,12 @@ def store(log_id):
     global _bytes
     record = current.get()
     data = record.get('_request_capture') if record else None
-    from_detached = False
+    generation = None
     if data is None and record is not None:
         # 迟到记账：`release()` 已经把捕获转走了，这里取回来。
-        data = _take_detached(record)
-        from_detached = data is not None
+        picked = _take_detached(record)
+        if picked is not None:
+            generation, data = picked
     if data is None or not log_id:
         logger.debug('request capture missing for usage %s (record=%s)',
                      log_id, record is not None)
@@ -273,7 +303,12 @@ def store(log_id):
     if size > MAX_CACHE_BYTES:
         return
     with _lock:
-        if not from_detached and record.get('_capture_generation') != _generation:
+        # 代次判定必须覆盖**两条**路径：请求内记账与迟到记账。
+        # 中转区带的是「落进中转站那一刻的代次」，`clear()` 之后它已经过期，
+        # 迟到的 store() 不能把旧正文写回缓存（那等于 clear 没生效）。
+        if generation is None:
+            generation = record.get('_capture_generation')
+        if generation != _generation:
             return
         _prune()
         previous = _entries.pop(log_id, None)
@@ -350,17 +385,18 @@ _DETACHED_MAX = 8
 _detached = OrderedDict()
 
 
-def _detach(record, data):
+def _detach(record, data, generation):
     key = record.get('id') if isinstance(record, dict) else None
     if not key:
         return
     with _lock:
-        _detached[key] = data
+        _detached[key] = (generation, data)
         while len(_detached) > _DETACHED_MAX:
             _detached.popitem(last=False)
 
 
 def _take_detached(record):
+    """取回中转区的捕获：`(代次, data)`，没有就 `None`。"""
     key = record.get('id') if isinstance(record, dict) else None
     if not key:
         return None
@@ -370,12 +406,14 @@ def _take_detached(record):
 
 def release(record):
     global _active_bytes
+    generation = record.get('_capture_generation')
     with _lock:
         _active_bytes = max(0, _active_bytes-record.pop('_capture_bytes', 0))
     data = record.pop('_request_capture', None)
     if data is not None:
         # 记账可能还没跑（取消/断开时 `asyncio.shield` 让它在后台继续），
         # 所以不能就地丢掉 —— 转存到中转站，`store()` 迟到时还能取到。
-        _detach(record, data)
+        # 代次一起带走：中转站里的数据必须知道自己属于哪一代。
+        _detach(record, data, generation)
     record.pop('_capture_enabled', None)
     record.pop('_capture_generation', None)

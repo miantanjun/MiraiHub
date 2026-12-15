@@ -15,9 +15,41 @@
 cd /home/admin/MiraiHub
 git fetch fork
 git reset --hard fork/main          # 不是 origin/main！
+python3 scripts/docker_env.py --write   # 补齐 prod 必填项（幂等；缺口令时会生成并打印）
 sudo docker compose up -d --build
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8790/api/app/version   # 期望 200
 ```
+
+## 首启失败：`RuntimeError: 启动策略校验失败 APP_ENV=prod`
+
+容器起来两秒就退，`docker logs` 里只有一段 traceback —— 说明 `.env` 缺了生产必填项，
+`admin/env_guard.py:assert_boot_policy()` 在 uvicorn import 阶段就 raise 了。
+最常见的两行是 `JOIN_TICKET_SECRET 未配置或短于 32 字节` 和 `ADMIN_CORS_ORIGINS 生产禁止 *`，
+原因都是 `.env` 照抄了 `.env.example` 的开发默认值。
+
+```bash
+python3 scripts/docker_env.py                 # 体检：列出哪几项不合规（退出码 1 = 起不来）
+python3 scripts/docker_env.py --write         # 只补这几项，其余 .env 行原样保留，写前备份 .env.bak-<时间戳>
+sudo docker compose up -d --build --force-recreate admin
+docker logs -f --tail=80 miraihub-admin-1     # 期望看到 Uvicorn running on http://0.0.0.0:8790
+```
+
+| 命中项 | 原因 | 脚本怎么补 |
+|---|---|---|
+| `JOIN_TICKET_SECRET 未配置或短于 32 字节` | `.env.example` 里没有这一项 | 生成 64 位十六进制随机串 |
+| `ADMIN_CORS_ORIGINS 生产禁止 *` | 开发默认值 `*` 留在生产 | 换成回环来源 + `--domain` 给的正式域名 |
+| `ADMIN_JWT_SECRET 缺失、过短或仍是开发默认值` | 示例值 `JWT_EXAMPLE_123456` 只有 17 字节 | 生成 64 位十六进制随机串 |
+| `ADMIN_JWT_EXPIRE_HOURS 应 <= 8` | `.env.example` 默认 24 | 改成 8 |
+| `ADMIN_PASSWORD 仍是 admin123 弱口令` | 手工填了弱口令 | 生成 24 字符随机口令并打印一次 |
+
+- 正式域名部署：`python3 scripts/docker_env.py --write --domain hub.example.com`
+  （会把 `https://hub.example.com`、`http://hub.example.com` 一起写进 CORS）
+- 轮换密钥：`--force-secrets`（两枚密钥都换，已登录会话全部失效）
+- 忘了口令：`docker compose exec admin printenv ADMIN_PASSWORD`
+
+安全边界没有被削弱：脚本只补「不补就起不来」的项，prod 仍然拒绝 `*`、
+拒绝 `ADMIN_DEV_TOOLS=1`、拒绝 `/api/app-source/*`。要临时放开是改 `APP_ENV=dev`，
+那是另一套语义（远超权限），不要和「补必填项」混为一谈。
 
 ## 部署后自检（两条，缺一不可）
 

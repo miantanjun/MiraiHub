@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { appearance } from '@/theme/useAppearance'
 import TitleTip from '../base/TitleTip.vue'
 import { vReveal } from '@/composables/usePageMotion'
 /**
@@ -136,8 +135,8 @@ const clickable = computed(() => Boolean(props.to))
     <div v-if="$slots.extra" class="mh-kpi__extra">
       <slot name="extra" />
     </div>
-    <span v-if="appearance.decorationsEnabled && $slots.ornament" class="mh-kpi__ornament" aria-hidden="true"><slot name="ornament" /></span>
-    <span v-if="appearance.decorationsEnabled" class="surface-sheen" aria-hidden="true"><i class="surface-sheen__light" /></span>
+    <span v-if="$slots.ornament" class="mh-kpi__ornament" aria-hidden="true"><slot name="ornament" /></span>
+    <span class="surface-sheen" aria-hidden="true"><i class="surface-sheen__light" /></span>
   </component>
 </template>
 

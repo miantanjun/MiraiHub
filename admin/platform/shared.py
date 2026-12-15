@@ -1086,10 +1086,15 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                  usage: dict | None, public_platform: str, storage: str = "",
                  error_kind: str = "", client_ip: str = "", use_case: str = "",
                  seq: int = 0, ttfb_ms: int | None = None,
-                 latency_ms: int | None = None, reasoning_effort: str = "") -> int | None:
+                 latency_ms: int | None = None, reasoning_effort: str = "",
+                 deduct: bool = True, charge_key: bool | None = None) -> int | None:
     """写一条带 `platform` 的用量日志，并扣 Key/账号额度。
 
     这是「用量日志里看不到 Qoder/Loomy」的直接修复点：两个网关以前根本没写。
+
+    `deduct=False` 可避免上游自行结算的平台重复扣本地账号余额。
+    `charge_key=True` 则仍累计网关 Key 自身的预算；None 默认跟随 deduct，
+    保持现有调用语义。上游账号余额与网关 Key 的限额是两个独立账本。
     """
     usage = usage if isinstance(usage, dict) else {}
     # **分段耗时自洽性修正**：`latency` 必须 >= `ttfb`，且两者差距过小
@@ -1148,7 +1153,7 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
         #
         # 现按绝对值扣：符号只表达「计量方向」，扣减量永远是 |credits|。
         spend = int(abs(credits)) if credits else 0
-        if key_id:
+        if (deduct if charge_key is None else charge_key) and key_id:
             # Key 侧同理：`credit_used` 是「已消耗」，负 credits 若直接累加
             # 会把已用额度往回冲，Key 看起来越用越免费。
             db.query(ApiKey).filter(ApiKey.id == key_id).update(
@@ -1158,9 +1163,13 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                    .with_for_update().first() if account_id else None)
         if account is not None:
             account.last_used_at = datetime.utcnow()
-            if spend:
-                account.balance_remain = max(
-                    0, int(account.balance_remain or 0) - spend)
+            if deduct and spend:
+                # `balance_remain == -1` 是「余额未知」哨兵（站点自己结算、
+                # 不提供余额接口的平台）。直接 max(0, -1 - spend) 会写成 0，
+                # 概览据此判成「额度耗尽」并把号摘掉 —— 只能对已知余额扣减。
+                current = account.balance_remain
+                if current is not None and int(current) >= 0:
+                    account.balance_remain = max(0, int(current) - spend)
         log = UsageLog(api_key_id=key_id or 0, account_id=account_id or 0,
                        platform=_storage_platform(public_platform, storage),
                        model=model or "", credits=credits,
@@ -1212,14 +1221,18 @@ REASONING_EFFORTS = frozenset({
 def reasoning_effort_of(body: dict) -> str:
     """从下游请求体里读出「思考程度」，只保留有限枚举，绝不落原始 payload。
 
-    三种写法都要认（客户端的方言不统一）：
+    四种写法都要认（客户端的方言不统一）：
 
       * OpenAI：`reasoning_effort: "high"`
       * Responses：`reasoning: {"effort": "high"}`
-      * Anthropic：`thinking: {"type": "enabled", "budget_tokens": 8192}`
+      * Anthropic 新协议：`output_config: {"effort": "max"}`（Claude Code 走这条）
+      * Anthropic 老协议：`thinking: {"type": "enabled", "budget_tokens": 8192}`
 
-    Anthropic 没有档位概念，只有预算，所以按预算记成 `budget:<n>`；
+    Anthropic 老协议没有档位概念，只有预算，所以按预算记成 `budget:<n>`；
     这比"统一折算成 high"更诚实 —— 日志里要能看出客户端到底要了多少。
+    `output_config.effort` 必须排在 `thinking` 之前：新版 Claude 的
+    `thinking` 只剩 `{"type":"adaptive"}`，档位全在 `output_config` 里，
+    先读 thinking 会一律记成 `adaptive`（客户端选 max 也看不出来）。
 
     **为什么这个函数必须放 shared**：以前只有 WorkBuddy 那条主链路
     （`proxy.py`）记了它，CodeArts / Loomy / Qoder / Trae / Raccoon 各自记账时
@@ -1234,6 +1247,11 @@ def reasoning_effort_of(body: dict) -> str:
         effort = reasoning.get("effort") if isinstance(reasoning, dict) else reasoning
     if isinstance(effort, str) and effort.strip().lower() in REASONING_EFFORTS:
         return effort.strip().lower()
+    output_config = body.get("output_config")
+    if isinstance(output_config, dict):
+        effort = output_config.get("effort")
+        if isinstance(effort, str) and effort.strip().lower() in REASONING_EFFORTS:
+            return effort.strip().lower()
     thinking = body.get("thinking")
     if isinstance(thinking, dict):
         if thinking.get("type") == "disabled":

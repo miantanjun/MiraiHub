@@ -16,7 +16,7 @@ interface Account { name?: string; type?: string; sec_uid: string }
 interface Reply {
   platforms?: JoinPlatform[]; copy?: { title?: string; sub?: string; intro?: string[]; foot?: string }
   session?: string; expires_in?: number; retry_after?: number; poll_interval?: number
-  qr_svg_data_uri?: string; qr_base64?: string; auth_url?: string; user_code?: string; need_callback?: boolean
+  qr_svg_data_uri?: string; qr_base64?: string; qr_mime?: string; auth_url?: string; user_code?: string; need_callback?: boolean
   status?: string; account?: { name?: string }; accounts?: Account[]; message?: string; error?: string
 }
 class JoinError extends Error {
@@ -110,7 +110,7 @@ export function useJoin() {
     try {
       const data = await request(endpoint(id, 'begin'), { mode: mode.value })
       if (!acceptSession(data, token, id)) return
-      qr.value = data.qr_svg_data_uri && /^data:image\/svg\+xml[;,]/.test(data.qr_svg_data_uri) ? data.qr_svg_data_uri : data.qr_base64 ? 'data:image/png;base64,' + data.qr_base64 : ''
+      qr.value = data.qr_svg_data_uri && /^data:image\/svg\+xml[;,]/.test(data.qr_svg_data_uri) ? data.qr_svg_data_uri : data.qr_base64 ? 'data:' + (data.qr_mime || 'image/png') + ';base64,' + data.qr_base64 : ''
       authUrl.value = safeAuthUrl(data.auth_url || ''); userCode.value = data.user_code || ''; needCallback.value = !!data.need_callback
       if (!qr.value && !authUrl.value && !userCode.value) throw new Error('未获取到有效的授权信息，请重新开始')
       pollMs = Math.min(8000, Math.max(2500, Number(data.poll_interval) || 3000))

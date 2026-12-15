@@ -20,7 +20,7 @@
  *     不出顶部进度条、不出骨架；默认 false，旧的 loading 行为不变；
  *   · 排序 / 筛选 / 数据刷新后保留表格内部滚动位置（11-polish-motion §1）；翻页、改每页条数仍回到顶部。
  */
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, watch, type HTMLAttributes, type VNodeChild } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, watch, type HTMLAttributes, type VNodeChild } from 'vue'
 import { NCheckbox, NDataTable, NPagination, NPopover, NSpin } from 'naive-ui'
 import type {
   DataTableColumns,
@@ -293,27 +293,6 @@ const useVirtual = computed(() =>
 /* ---------- 键盘与整行点击 ---------- */
 const bodyRef = ref<HTMLElement | null>(null)
 const cardsRef = ref<HTMLElement | null>(null)
-// Fixed columns need an opaque backing only when horizontal content overlaps.
-// Write a DOM attribute rather than reactive state, avoiding a render/resize loop.
-let overflowObserver: ResizeObserver | null = null
-let overflowRoot: HTMLElement | null = null
-function syncHorizontalOverflow(): void {
-  const root = bodyRef.value
-  if (root !== overflowRoot) {
-    overflowObserver?.disconnect()
-    overflowRoot = root
-    if (root) overflowObserver?.observe(root)
-  }
-  if (!root) return
-  const scrollers = root.querySelectorAll<HTMLElement>('.n-data-table-base-table-body .v-vl, .n-data-table-base-table-body .n-scrollbar-container, .n-data-table-base-table-body')
-  root.toggleAttribute('data-horizontal-overflow', Array.from(scrollers).some(scroll => scroll.scrollWidth > scroll.clientWidth + 1))
-}
-onMounted(() => {
-  if (typeof ResizeObserver === 'function') overflowObserver = new ResizeObserver(syncHorizontalOverflow)
-  syncHorizontalOverflow()
-})
-onUpdated(syncHorizontalOverflow)
-onBeforeUnmount(() => overflowObserver?.disconnect())
 const ROW_SELECTOR = 'tr[data-mh-row]'
 /** 点在这些元素里不算「点这一行」。 */
 const INTERACTIVE_SELECTOR =

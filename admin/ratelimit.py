@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import threading
 import time
@@ -144,13 +145,23 @@ def _is_ip_global_key(key: str) -> bool:
 def _is_locked_key(key: str) -> tuple[bool, int]:
     if _USE_REDIS:
         ttl = _redis.ttl(f"wb:login:lock:{key}")
-        if ttl and ttl > 0:
-            return True, int(ttl)
+        # `ttl` 语义：-2 = 键不存在、-1 = 没有过期时间、0..n = 剩余秒数。
+        # **`ttl == 0` 是「还剩不到一秒」，不是「没锁」**：原来的
+        # `ttl > 0` 会在这个窗口里报「未锁定」，界面上写着还能试，
+        # 提交却继续被拒 —— 用户只会以为「提示是错的」。
+        if ttl is None:
+            return False, 0
+        if ttl == -1:
+            return True, int(settings.LOGIN_LOCK_SECONDS)
+        if ttl >= 0:
+            return True, max(1, int(ttl))
         return False, 0
     now = time.time()
     until = _memory_locked.get(key, 0.0)
     if until > now:
-        return True, int(until - now)
+        # 同样要向上取整：剩 0.4 秒时 `int()` 得到 0，调用方按「wait > 0」
+        # 判定就会报告未锁定。
+        return True, max(1, int(math.ceil(until - now)))
     return False, 0
 
 

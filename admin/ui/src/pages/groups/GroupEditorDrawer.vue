@@ -8,8 +8,9 @@
  * 校验通过后 emit('submit', payload)，接口调用和 Toast 在页面里做；失败时抽屉保持打开。
  */
 import { computed, ref, watch } from 'vue'
-import { NInput, NTransfer } from 'naive-ui'
+import { NInput } from 'naive-ui'
 import { Badge, ErrorBlock, FormDrawer, FormField, HelpTip } from '@/components'
+import GroupModelPicker from './GroupModelPicker.vue'
 import { failureText } from '@/utils/error'
 import { useI18n } from '@/i18n'
 import {
@@ -59,12 +60,6 @@ const submitText = computed(() => (props.editing ? t('page.groups.submit.save') 
 const plan = computed(() => (catalog.value ? buildGroupEditorOptions(catalog.value, selection.value, t) : null))
 const editorOptions = computed<GroupModelOption[]>(() => plan.value?.options || [])
 
-const optionIndex = computed(() => {
-  const index = new Map<string, GroupModelOption>()
-  for (const option of editorOptions.value) index.set(option.value, option)
-  return index
-})
-
 const outOfCatalog = computed(() => editorOptions.value.filter((option) => !option.known || !option.enabled))
 
 const outOfCatalogHint = computed(() =>
@@ -78,17 +73,6 @@ const outOfCatalogHint = computed(() =>
 )
 
 const transferEmpty = computed(() => Boolean(catalog.value) && !catalogLoading.value && editorOptions.value.length === 0)
-
-function transferFilter(pattern: string, option: { label: string; value: string | number }): boolean {
-  const keyword = pattern.trim().toLowerCase()
-  if (!keyword) return true
-  const meta = optionIndex.value.get(String(option.value))
-  const haystack = [option.label, String(option.value), meta?.modelId, meta?.platform, ...(meta?.platforms || [])]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-  return haystack.includes(keyword)
-}
 
 async function ensureCatalog(force = false): Promise<void> {
   if (catalogLoading.value) return
@@ -125,8 +109,8 @@ watch(
   { immediate: true },
 )
 
-function onTransfer(value: Array<string | number>): void {
-  selection.value = value.map(String)
+function onSelectionChange(value: string[]): void {
+  selection.value = Array.isArray(value) ? value.slice() : []
   selectionEdited.value = true
   errorModels.value = ''
 }
@@ -186,17 +170,12 @@ function submit(): void {
         <div v-else-if="catalogLoading && !catalog" class="ge-skeleton" aria-busy="true">
           <span v-for="index in 4" :key="index" class="mh-skeleton ge-skeleton__row" />
         </div>
-        <NTransfer
+        <GroupModelPicker
           v-else
-          :value="selection"
+          :model-value="selection"
           :options="editorOptions"
-          source-filterable
-          :source-title="t('page.groups.transfer.source')"
-          :target-title="t('page.groups.transfer.target')"
-          :source-filter-placeholder="t('page.groups.transfer.searchPlaceholder')"
-          :filter="transferFilter"
-          size="small"
-          @update:value="onTransfer"
+          :height="340"
+          @update:model-value="onSelectionChange"
         />
         <p v-if="catalogLoading && catalog" class="ge-hint">{{ t('page.groups.catalogRefreshing') }}</p>
         <p v-if="transferEmpty" class="ge-hint">{{ t('page.groups.catalogEmpty') }}</p>
@@ -219,10 +198,6 @@ function submit(): void {
   display: grid;
   gap: var(--sp-2);
   min-width: 0;
-}
-
-.ge-transfer :deep(.n-transfer) {
-  height: 320px;
 }
 
 .ge-skeleton {

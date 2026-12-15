@@ -48,16 +48,24 @@ logger = logging.getLogger("admin.public_auth")
 router = APIRouter(prefix="/api/open", tags=["public-entry"])
 
 SESSION_TTL = 600          # 单个登录会话 10 分钟
-MAX_SESSIONS_PER_IP = 3    # 单 IP 并发登录会话上限
+#: 单 IP 并发登录会话上限。原来是 3 —— 一群朋友连同一个 WiFi（同一个出口 IP）
+#: 时，第 4 个人直接 429「尝试过于频繁」，正是「多人批量注册被卡」的一部分。
+#: 正常流程 verify 成功即 drop_session，所以这里限的只是**同时在做**的人数。
+MAX_SESSIONS_PER_IP = 6
 
 #: 限流桶：名称 → (次数, 窗口秒)
+#:
+#: 这些桶按 **IP** 分账（不是全局），所以一个人刷不会连累别人；但同一出口 IP
+#: （家庭/公司 WiFi、运营商 CGNAT）下的人共享同一份额度。2026-12-02 报障后
+#: 把 sms / verify 放宽到「够一群人用」，真正的成本闸门移到
+#: `admin/sms_budget.py`（号码间隔 + 单 IP 每小时 + 全出口令牌桶）。
 LIMITS = {
-    "begin": (6, 600),
+    "begin": (12, 600),
     "poll": (90, 60),
-    "sms": (3, 600),
-    "verify": (6, 600),
+    "sms": (10, 600),
+    "verify": (12, 600),
     "cancel": (20, 600),
-    "select": (6, 600),
+    "select": (12, 600),
     "platforms": (30, 60),
 }
 
@@ -193,7 +201,21 @@ def _load_adapters() -> dict[str, _Adapter]:
     out: dict[str, _Adapter] = {}
     #: 豆包已从网关整体移除（2026-11-15），公开入口也不再提供它的注册。
     #: marvis（腾讯 Marvis）2026-11-16 接入：扫码 + 粘贴回调，与控制台同源。
-    for name in ("workbuddy", "loomy", "raccoon", "minimax", "marvis"):
+    #:
+    #: 2026-12-02 补三个「免客户端」平台（用户要求「能扫描/手机号/官方授权
+    #: 直接登录入库的都默认出现在公开页」）：
+    #:   · krowork —— 手机号验证码（服务端跑完全程）
+    #:   · qoder   —— 设备码授权链接（手机点开授权即可）
+    #:   · codar   —— 扫码（二维码服务端下载成 data URI）
+    #:
+    #: **没有**加进来的（都不满足「免客户端」，加了就是死路）：
+    #:   · astudio —— 靠「本机 AStudio 登录态文件变化」导入，必须有桌面端；
+    #:   · wps-lingxi —— `auth/start` 在**服务端**拉起浏览器，手机点不到；
+    #:   · trae —— 回调地址被上游钉死成 `http://127.0.0.1:<port>/authorize`，
+    #:     必须由用户把地址栏贴回来，且设备指纹取自现役账号（公开页没有），
+    #:     强行开放会造出一批「能进池但一调就 401」的号；
+    #:   · codearts / mobileclaw / quwork —— 只有本机扫描或粘贴凭证。
+    for name in _ADAPTER_NAMES:
         try:
             mod = __import__("admin.platform.%s.public_auth" % name,
                              fromlist=["spec"])
@@ -206,6 +228,11 @@ def _load_adapters() -> dict[str, _Adapter]:
     return out
 
 
+#: 公开入口支持（且免客户端）的平台顺序 = 展示顺序。
+_ADAPTER_NAMES = ("workbuddy", "loomy", "krowork", "qoder",
+                  "raccoon", "minimax", "marvis", "codar")
+
+
 _ADAPTERS = _load_adapters()
 
 #: 平台清单：workbuddy 是既有 /join 流（前端直连旧端点），永远排第一。
@@ -213,8 +240,9 @@ WORKBUDDY_SPEC = {"id": "workbuddy", "label": "WorkBuddy", "modes": ["sms"],
                   "order": 10, "legacy": True}
 
 #: 每平台默认开放（管理页可单独关掉某一个）
-DEFAULT_PLATFORM_FLAGS = {"workbuddy": True, "loomy": True,
-                          "raccoon": True, "minimax": True, "marvis": True}
+DEFAULT_PLATFORM_FLAGS = {"workbuddy": True, "loomy": True, "krowork": True,
+                          "qoder": True, "raccoon": True, "minimax": True,
+                          "marvis": True, "codar": True}
 
 
 # ---------------------------------------------------------------------------
@@ -461,9 +489,17 @@ def open_poll(platform: str, session: str, request: Request, db: Session = Depen
         result = ad.poll(str(session or ""), db, info)
     except HTTPException:
         raise
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         _audit("poll_error", platform, ip)
-        return {"ok": True, "status": "pending"}
+        # **不要假装 pending**：以前这里 `return {"status": "pending"}`，
+        # 于是服务端内部错误（比如调用了一个不存在的函数）对前端表现成
+        # 「上游还没授权好」，用户只能眼睁睁等到会话过期 ——
+        # 2026-12-02「官方页已登录成功、插件页一直等待」就是这么来的。
+        # 现在显性失败，同时把异常打进日志（带堆栈），事后能一眼定位。
+        logger.warning("公开入口 poll 异常 platform=%s session=%s: %s",
+                       platform, str(session or "")[:8], exc, exc_info=True)
+        return {"ok": True, "status": "failed",
+                "message": "服务端处理授权结果失败，请点「重新开始」再试一次"}
     if result.get("status") == "done":
         drop_session(str(session or ""))
         _audit("done", platform, ip)

@@ -606,6 +606,77 @@ def _drop_retired_rows(rows):
     return kept
 
 
+def _credits_label(mult, raw: str = "") -> str:
+    """信用倍率标签（`x0.11`），只出现在 `?detail=1` 的控制台视图里。
+
+    为什么要有这个字符串：Go 版网关的 `/v1/models` 本来就带 `credits`
+    （客户端里的模型名长这样：`[网关] Deepseek-V4.1-Flash · x0.11`），
+    WorkDaddy 的「注册模型」面板既按它渲染倍率徽章，也按它拼 models.json
+    的模型名。迁到 MiraiHub 后这个字段整个消失 —— 面板上倍率那一列空白，
+    上下文/能力也全成了 0（形状对不上），点「应用」还会把好条目写坏。
+
+    优先用 `credits_raw`（同步时上游给的原始串），否则按数值格式化。
+    `0` = 免费、负数 = 无倍率概念（按 token 计量），都不给标签。
+    """
+    text = " ".join(str(raw or "").split())
+    if text:
+        # `x2.20 credits` 这类带后缀的原始串只取倍率本身
+        head = text.split(" ")[0].rstrip(",;、")
+        if head[:1].lower() == "x" and len(head) > 1:
+            return head.lower()
+    try:
+        value = float(mult)
+    except (TypeError, ValueError):
+        return ""
+    if value > 0:
+        return "x%g" % value
+    if value < 0:
+        # 负数 = 无倍率概念（图片/视频/Loomy 这类按上游实际用量计费）
+        return "按量"
+    return ""
+
+
+def _merge_caps(items) -> dict:
+    """组内成员的能力**逐键**合并：先到先得，只把缺的键从后面的成员补上。
+
+    为什么不「整条取第一条有数据的」：跨平台同名模型里，metadata 残缺的平台
+    排在前面时会把整份 caps 定死 —— 实测 marvis 的 `main-auto` 没有
+    `supports_tools`，聚合条目就丢了这个键，客户端据此认为模型不支持工具调用。
+    逐键合并保持原有取值优先级，只补齐空缺。
+    """
+    merged: dict = {}
+    for it in items:
+        caps = it.get("caps")
+        if not isinstance(caps, dict):
+            continue
+        for key, value in caps.items():
+            merged.setdefault(key, value)
+    return merged
+
+
+def _best_credits(items) -> str:
+    """聚合视图的倍率标签：取组内「最贵」那一项的标签。
+
+    正倍率优先（有正面倍率说明真按倍率计费），负数（无倍率概念）只在
+    全组都没有正倍率时才用。标签优先复用该项同步来的原始串（`x0.50`），
+    这样和 Go 版网关下发的字符串一模一样。
+    """
+    best_rank = None
+    best_item = None
+    for it in items:
+        mult = it.get("multiplier")
+        if not isinstance(mult, (int, float)):
+            continue
+        value = float(mult)
+        rank = (1, value) if value > 0 else (0, value)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_item = it
+    if best_item is None:
+        return ""
+    return str(best_item.get("credits") or "") or _credits_label(best_item.get("multiplier"))
+
+
 def build_payload(db, *, aggregate_only: bool = False,
                   group_id: int = 0) -> dict:
     """模型清单（OpenAI `/v1/models` 形状）。
@@ -706,6 +777,13 @@ def build_payload(db, *, aggregate_only: bool = False,
                 # display 只在有官方展示名时才用；没有就退回可读名
                 # （否则槽位名会被当成展示名，卡片上又是 `main-auto`）
                 "display": display or readable,
+                # 信用倍率：`credits_raw` 是管理员同步时上游给的原始串
+                # （`x0.11` / `x2.20 credits`），没有就按数值格式化。
+                # 只给 `?detail=1` 的控制台视图用 —— 严格视图会被
+                # `to_openai_strict` 的白名单裁掉，客户端拿到的形状不变。
+                "credits": _credits_label(getattr(row, "credit_multiplier", None),
+                                          getattr(row, "credits_raw", "")),
+                "multiplier": getattr(row, "credit_multiplier", None),
                 # 能力信息（上下文/输出/图片/推理）来自上游 metadata，
                 # 之前完全没输出，客户端只能看到模型名 —— 于是所有模型
                 # 都显示成「文本 / 256K / 不支持推理」。
@@ -749,12 +827,16 @@ def build_payload(db, *, aggregate_only: bool = False,
                 "base_model": head["model_id"],
                 "display_name": head["display"],
                 "platforms": sorted(by_platform.keys()),
-                # 能力信息（取组内第一条有数据的）
-                **next(({"caps": it["caps"]} for it in by_platform.values()
-                        if it.get("caps")), {}),
-                **_caps_flat(
-                    next((it["caps"] for it in by_platform.values()
-                          if it.get("caps")), None) or {}, head["display"]),
+                # 聚合视图一条代表多个平台，倍率取「最贵的那个」——
+                # 调度落到哪个平台不由调用方决定，取最小值会低估成本。
+                "credits": _best_credits(by_platform.values()),
+                # 能力信息：组内**逐键**取第一个有值的（不是「整条取第一条」）——
+                # 原来整条取会让 marvis 这种 metadata 残缺的平台把 `supports_tools`
+                # 一起吞掉，聚合条目于是变成「不支持工具调用」，客户端注册后
+                # 整个 agent 都用不了工具。
+                **({"caps": _merge_caps(by_platform.values())} if any(
+                    it.get("caps") for it in by_platform.values()) else {}),
+                **_caps_flat(_merge_caps(by_platform.values()), head["display"]),
             })
     else:
         for key_, members in groups.items():
@@ -798,6 +880,10 @@ def build_payload(db, *, aggregate_only: bool = False,
                     "realm": item["realm"],
                     "base_model": item["model_id"],
                     "display_name": display_name,
+                    # 信用倍率 / 数值倍率（仅 `?detail=1` 可见；供 WorkDaddy
+                    # 「注册模型」面板显示「消耗倍率」徽章）
+                    "credits": item.get("credits") or _credits_label(item.get("multiplier")),
+                    "credit_multiplier": item.get("multiplier"),
                     # 上下文 / 输出 / 图片 / 推理 —— 客户端靠这些决定
                     # 「能不能传图」「推理等级面板要不要显示」。
                     "caps": item.get("caps") or {},

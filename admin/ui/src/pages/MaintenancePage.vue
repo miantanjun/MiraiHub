@@ -203,6 +203,48 @@ function onCommandTab(value: string | number): void {
   if (COMMAND_TABS.some((item) => item.value === tab)) commandTab.value = tab
 }
 
+/* ------------------------------------------------------------------ *
+ * 「检查更新」按钮
+ *
+ * 旧行为：点一下 → 按钮转圈（最长 15 秒的 GitHub 往返）→ **结果只写进
+ * 页面里那张版本卡**。版本卡在设置页第一屏的上方，但用户点的是页头右上角
+ * 的按钮，视线没跟过去 —— 体验就是「转一圈没反应，我以为坏了，结果在下面」。
+ *
+ * 现在三件事一起做：
+ *   1. 等请求回来之后**立刻**给一条 toast（有新版本 / 已是最新 / 为什么失败）；
+ *   2. 把版本卡滚进视野（`block:'start'`）；
+ *   3. 失败原因同时保留在卡片顶部（见模板里的 `.update-warning`），
+ *      不再埋在版本号下面第二屏。
+ * ------------------------------------------------------------------ */
+function versionCardEl(): HTMLElement | null {
+  if (typeof document === "undefined") return null
+  return document.getElementById("maintenance-version")
+}
+
+function scrollToVersionCard(): void {
+  const el = versionCardEl()
+  if (!el) return
+  try {
+    el.scrollIntoView({ behavior: "smooth", block: "start" })
+  } catch {
+    /* 老 WebView 不支持 options：忽略，卡片本身仍然是可见的 */
+  }
+}
+
+async function onCheckUpdate(): Promise<void> {
+  if (checking.value) return
+  await load(false)
+  const current = view.value
+  if (current.warning) {
+    toast.error(failureText(t("page.maintenance.action.checkUpdate"), new Error(current.warning)))
+  } else if (current.available) {
+    toast.success(t("page.maintenance.toast.updateFound", { tag: current.latestTag || "" }))
+  } else {
+    toast.success(t("page.maintenance.toast.upToDate", { version: current.version || "—" }))
+  }
+  scrollToVersionCard()
+}
+
 function onDeploy(value: string | number): void {
   const method = String(value) as DeployMethod
   if (!DEPLOY_METHODS.includes(method)) return
@@ -459,7 +501,7 @@ onBeforeUnmount(stopNativePoll)
     @discard="onCancelDir"
   >
     <template #actions>
-      <Btn variant="default" :loading="checking" @click="load(false)">
+      <Btn variant="default" :loading="checking" @click="onCheckUpdate">
         {{ t('page.maintenance.action.checkUpdate') }}
       </Btn>
     </template>
@@ -493,6 +535,10 @@ onBeforeUnmount(stopNativePoll)
         <Badge :tone="view.statusTone" dot>{{ view.statusText }}</Badge>
       </div>
 
+      <!-- 失败原因提到版本号正下方：旧版埋在 meta 之后，用户点完「检查更新」
+           觉得「没反应」，实际报错在下面看不见的位置。 -->
+      <p v-if="view.warning" class="warn-text update-warning" role="alert">{{ view.warning }}</p>
+
       <div class="version-meta">
         <!-- 已是最新时不再重复「最新正式版 vX」（第 2 轮审查 P1-6：版本号三连）。 -->
         <span v-if="view.available || !view.latestTag">
@@ -509,8 +555,6 @@ onBeforeUnmount(stopNativePoll)
           {{ t('page.maintenance.releasesLink') }}<ExternalLink :size="14" />
         </a>
       </div>
-
-      <p v-if="view.warning" class="warn-text" role="status">{{ view.warning }}</p>
 
       <Section :title="t('page.maintenance.deploy.title')">
         <Segmented
@@ -777,6 +821,18 @@ onBeforeUnmount(stopNativePoll)
   font-size: var(--fs-small);
   line-height: var(--lh-small);
   color: var(--warn);
+  max-width: 80ch;
+}
+/* 更新失败提示：贴在版本号下面，左侧一条色带，扫一眼就知道「检查更新出了什么」。 */
+.update-warning {
+  margin: var(--sp-1) 0 0;
+  padding: var(--sp-1) var(--sp-2);
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft, rgba(224, 167, 67, 0.08));
+  border-radius: 6px;
+  color: var(--warn);
+  font-size: var(--fs-small);
+  line-height: var(--lh-small);
   max-width: 80ch;
 }
 .action-row {

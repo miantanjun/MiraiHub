@@ -95,13 +95,43 @@ export interface KeyCreatePayload {
   aggregate: boolean
 }
 
-/** GET /api/keys/{id}/view（410 = 该 Key 创建于查看功能上线前）。 */
+/** GET /api/keys/{id}/view（410 = 明文没存 / 存了但当前密钥解不开）。 */
 export interface KeyViewPayload {
   id: number
   name: string
   key: string
   key_prefix: string
   created_at: string | null
+}
+
+/**
+ * `view` 回 410 时后端给的结构化原因（admin/routers/keys.py:_key_full_error）。
+ *
+ *   · `never_stored`  —— 建于查看功能上线前，当时没落库；
+ *   · `secret_rotated`—— 存过，但 ADMIN_JWT_SECRET / ADMIN_SECRET_KEY 被轮换过，解不开。
+ *
+ * 两种都**不影响 Key 本身可用**（鉴权只看 key_hash），丢的只是「还能不能再显示明文」。
+ */
+export interface KeyViewBlockedDetail {
+  reason: 'never_stored' | 'secret_rotated' | string
+  message: string
+  key_still_works: boolean
+}
+
+/** POST /api/keys/{id}/regenerate：原地换值（id / 分组 / 额度 / 绑定都不变）。 */
+export interface KeyRegeneratePayload {
+  id: number
+  name: string
+  key: string
+  key_prefix: string
+  group_id: number
+  account_id: number | null
+  account_ids: number[]
+  platform: string
+  unlimited: boolean
+  credit_limit: number
+  credit_used: number
+  note: string
 }
 
 /** GET /api/keys/{id}/usage。 */
@@ -241,6 +271,16 @@ export function createKey(body: KeyCreateInput): Promise<KeyCreatePayload> {
 
 export function viewKey(id: number): Promise<KeyViewPayload> {
   return http<KeyViewPayload>('GET', '/api/keys/' + id + '/view')
+}
+
+/**
+ * 原地重设 Key 的值（`POST /api/keys/{id}/regenerate`）。
+ *
+ * 用于「明文解不开」的场景（key_full 建于查看功能之前 / secret 轮换过）：
+ * 不必删了重建、不必重配分组与账号绑定，**旧值立刻失效、新值立刻生效**。
+ */
+export function regenerateKey(id: number): Promise<KeyRegeneratePayload> {
+  return http<KeyRegeneratePayload>('POST', '/api/keys/' + id + '/regenerate')
 }
 
 export function keyUsage(id: number): Promise<KeyUsagePayload> {

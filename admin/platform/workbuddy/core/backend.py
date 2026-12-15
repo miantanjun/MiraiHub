@@ -14,7 +14,8 @@ from datetime import datetime
 
 import httpx
 
-from converter import BACKEND, CredentialError, CredentialManager  # 复用既有后端鉴权 / 刷新 / 模型 / 额度逻辑
+from converter import (BACKEND, CredentialError, CredentialManager,  # 复用既有后端鉴权 / 刷新 / 模型 / 额度逻辑
+                       normalize_enterprise_id)
 
 #: 项目根加入 sys.path，便于导入根目录的 wb_install（与 converter 同级）。
 #: admin 包可能在 `uvicorn admin.server:app` 下被导入，此时根目录不一定在
@@ -206,7 +207,8 @@ def parse_auth_meta(auth_json: str) -> dict:
     acct = data.get("account") or {}
     return {
         "uid": str(acct.get("uid") or ""),
-        "enterprise_id": str(acct.get("enterpriseId") or ""),
+        # 个人版哨兵（"personal"）不能落库成企业 ID，否则整条链路都会按企业版走。
+        "enterprise_id": normalize_enterprise_id(acct.get("enterpriseId")),
         "domain": str(auth.get("domain") or ""),
         # An encrypted wrapper is not a nickname and must never reach the UI.
         "nickname": acct.get("nickname") if isinstance(acct.get("nickname"), str) else "",
@@ -296,6 +298,11 @@ class AccountSession:
 
             headers.update(qimei.device_headers(
                 uid=self._uid(), auth=self._sess_auth()))
+            # 注意：这里**不要**加出站日志。`cm.get_headers()`（converter.py 的
+            # CredentialManager）已经带上了这个头，所以本方法每次都走上面的
+            # early return，写在这里的日志永远不会执行 —— 会让人误判成
+            # 「设备头没发出去」。线上真值的观测点在
+            # `admin/upstream_http.py:_device_wire_probe`（httpx 请求钩子）。
         except Exception:          # 设备号出问题绝不能挡住业务请求
             pass
 

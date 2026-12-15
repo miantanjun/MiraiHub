@@ -28,6 +28,21 @@ def _prefix_of(record, result) -> str:
     return str(result.get("credit_event_key") or f"growth:{record.id}") + ":"
 
 
+def _like_escape(prefix: str) -> str:
+    """把前缀里的 LIKE 元字符转义掉。
+
+    `event_key` 的前缀来自成长计划的 `credit_event_key`（外部写入的字符串），
+    里面完全可能有 `_` 或 `%`。不转义的话 `LIKE 'growth:1_2:%'` 里的 `_`
+    会被当成「任意一个字符」，于是 `growth:1X2:...` 也算命中 ——
+    幂等判断直接误判成「已经发过奖励」，用户少拿积分，而且没有任何报错。
+
+    转义字符用 `\\`：SQLite 与 MySQL 都认（MySQL 默认也是反斜杠）。
+    """
+    return (prefix.replace("\\", "\\\\")
+                  .replace("%", "\\%")
+                  .replace("_", "\\_"))
+
+
 def record_rewards(db, record, *, existing=None, accounts=None):
     """把一条成长记录里的奖励落成 `confirmed` 流水（幂等）。
 
@@ -40,7 +55,8 @@ def record_rewards(db, record, *, existing=None, accounts=None):
     if existing is not None:
         if prefix in existing:
             return
-    elif db.query(CreditEvent.id).filter(CreditEvent.event_key.like(prefix + "%")).first():
+    elif db.query(CreditEvent.id).filter(
+            CreditEvent.event_key.like(_like_escape(prefix) + "%", escape="\\")).first():
         return
     account = (accounts.get(record.account_id) if accounts is not None
                else db.get(Account, record.account_id))
@@ -148,7 +164,9 @@ def attach_balance(db, record_ids, balance):
         result["balance_after"] = int(balance)
         record.result_json = json.dumps(result, ensure_ascii=False)
         prefix = str(result.get("credit_event_key") or f"growth:{record.id}") + ":"
-        last = db.query(CreditEvent).filter(CreditEvent.event_key.like(prefix + "%")).order_by(CreditEvent.id.desc()).first()
+        last = db.query(CreditEvent).filter(
+            CreditEvent.event_key.like(_like_escape(prefix) + "%", escape="\\")
+        ).order_by(CreditEvent.id.desc()).first()
         if last:
             last.balance_after = int(balance)
 

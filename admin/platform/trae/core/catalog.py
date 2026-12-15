@@ -45,6 +45,35 @@ def _compact(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
 
 
+#: 走 `llm_raw_chat`（v1 老端点）的目录分组。
+CHAT_GROUPS = frozenset({"chat_v3"})
+#: 走 `/api/agent/v3/llm_utils_chat`（SOLO / Agent 通道）的分组。
+SOLO_GROUPS = frozenset({"solo_agent", "solo_coder", "solo_agent_lite"})
+
+
+def is_solo_groups(groups) -> bool:
+    """按目录分组判断「是否必须走 SOLO 通道」。
+
+    这是**修「上游新模型同步进来却调不通」的关键判据**：
+
+      * 出现在 `chat_v3` -> 老端点认它，走哪条都行（不算 SOLO-only）；
+      * 只在 `solo_agent` / `solo_coder` 里 -> 老端点回 4023，必须走 SOLO。
+
+    以前靠 `solo.SOLO_ONLY` 那张手写名单判断，上游发新模型（例如只进
+    `solo_agent` 的 `Kuka-T`）时名单里没有它，请求就被打去 `llm_raw_chat`，
+    上游回 4023「模型不存在」，还会被记成 model_block 负缓存 —— 在面板上
+    看起来就是「新模型同步不进来 / 同步了也调不通」。
+
+    分组为空（上游 `model_list` 不带这个字段）时返回 False，交给兜底名单。
+    """
+    names = {str(g or "").strip().lower() for g in (groups or ())}
+    if not names:
+        return False
+    if names & CHAT_GROUPS:
+        return False
+    return bool(names & SOLO_GROUPS)
+
+
 def _aliases_of(model: dict) -> set[str]:
     names = set()
     for key in ("key", "name", "upstream_key", "display_name"):
@@ -84,6 +113,9 @@ def _entry_from_snapshot(model: dict, realm: str) -> dict:
         "multimodal": bool(model.get("multimodal")),
         "fee_level": model.get("fee_model_level"),
         "provider": model.get("provider"),
+        # 目录分组决定「走哪条通道」（见 pages 注释）：`chat_v3` = 老端点，
+        # `solo_agent` 等 = SOLO。快照里带着它，运行时才不用猜。
+        "groups": [str(g) for g in (model.get("groups") or ()) if g],
         "source": "snapshot",
     }
 
@@ -228,6 +260,9 @@ def note_live_rows(realm: str, rows) -> int:
                 "fee_level": row.get("fee_model_level"),
                 "provider": row.get("provider"),
                 "source": row.get("source") or "live",
+                # 目录分组：决定走 `llm_raw_chat` 还是 SOLO 通道。
+                # 客户端目录会带（见 desktop_catalog），上游 model_list 不带 -> 空表。
+                "groups": [str(g) for g in (row.get("groups") or ()) if g],
                 # 免费可用性：客户端目录会给 `free`（由 identity_list 推导）。
                 # 上游 model_list 没有这个字段 -> 保持 None（未知），
                 # 上层据此区分「确定要会员」与「不知道」，不会误藏模型。

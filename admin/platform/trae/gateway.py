@@ -1066,7 +1066,7 @@ async def chat_completions(request: Request) -> StreamingResponse | JSONResponse
         # 回 4023「模型不存在」—— 那个错误码是端点级的，不是模型级的。
         from admin.platform.trae.core import solo as trae_solo
 
-        if trae_solo.is_solo_model(model):
+        if trae_solo.is_solo_model(model, realm):
             return await _solo_chat(request, db, key, payload, realm, model,
                                     messages, wants_stream, allowed,
                                     target="chat")
@@ -1154,7 +1154,7 @@ async def responses(request: Request) -> StreamingResponse | JSONResponse:
         # 负缓存 6 小时 → 后续所有请求都 503「没有可用账号」。
         from admin.platform.trae.core import solo as trae_solo
 
-        if trae_solo.is_solo_model(model):
+        if trae_solo.is_solo_model(model, realm):
             return await _solo_chat(request, db, key, payload, realm, model,
                                     messages, wants_stream, allowed,
                                     target="responses")
@@ -1230,7 +1230,7 @@ async def messages(request: Request) -> StreamingResponse | JSONResponse:
         # 否则老端点回 4023「模型不存在」并污染 model_block 负缓存。
         from admin.platform.trae.core import solo as trae_solo
 
-        if trae_solo.is_solo_model(model):
+        if trae_solo.is_solo_model(model, realm):
             return await _solo_chat(request, db, key, payload, realm, model,
                                     messages_list, wants_stream, allowed,
                                     target="messages")
@@ -1326,37 +1326,67 @@ def _estimate_tokens(text: str) -> int:
 
 
 async def list_models(request: Request) -> JSONResponse:
-    """`/v1/models`：目录 + 上游真实清单合并去重。
+    """`/v1/models`：客户端目录 + 上游真实清单合并去重。
 
-    上游 `model_list` 只有当前账号可用的少数几个模型，而快照里有更多；
-    只回上游会让大量模型「消失」，只回快照会让客户端点到调不通的模型。
-    因此：**上游清单优先排前**，快照补在后面并标 `available=false`。
+    上游 `model_list` 只有当前账号可用的 6~9 个**旧**模型（实测 2026-10：
+    国内 6 个、国际 9 个），而客户端 `state.vscdb` 里有几十个当前在用的新
+    模型。只回上游会让新模型「消失」—— 这正是「上游发了新模型但面板里
+    看不到」的根因；只回快照会让客户端点到调不通的模型。
+
+    因此顺序是：**客户端目录（权威全量）> 上游 model_list（兜底）> 快照**，
+    快照补在后面并标 `available=false`。
     """
     db = SessionLocal()
     try:
         key = await asyncio.to_thread(_auth, db, request)
         realm, _model = resolve_target(request, None, key)
+
         def _probe_live():
+            """返回 `(可用名单, 说明, 来源)`。
+
+            **先读客户端目录**：它才是当前全量；读不到（本机没装 Trae /
+            库被锁 / 从未登录）才回上游 `model_list`。反过来的话，上游那
+            6~9 个旧模型会把新模型全盖掉，面板上就是「同步不到」。
+            """
             live: set[str] = set()
+            notes: list[str] = []
+            try:
+                from admin.platform.trae.services import desktop_catalog
+
+                desktop = desktop_catalog.read_models(realm)
+                if desktop["models"]:
+                    catalog.note_live_rows(
+                        realm, [{**row, "source": "desktop"}
+                                for row in desktop["models"]])
+                    live = {str(row.get("name") or "") for row in desktop["models"]}
+                    return live, "", "desktop"
+                if desktop.get("error"):
+                    notes.append(desktop["error"])
+            except Exception as exc:  # noqa: BLE001 - 目录只是加分项
+                notes.append("客户端目录读取失败：%s" % exc)
             try:
                 account = trae_pool.select(db, realm=realm, key_id=getattr(key, "id", None),
                                            account_id=getattr(key, "account_id", None),
                                            key=key, mark_picked=False)
                 if account is None:
-                    return live, "号池里没有可用的 Trae 账号，仅返回目录"
+                    notes.append("号池里没有可用的 Trae 账号，仅返回目录")
+                    return live, "；".join(notes), "snapshot"
                 creds = trae_pool.credentials(db, account)
                 rows = client.fetch_model_list(creds, realm)
-                catalog.note_live_rows(realm, rows)
+                catalog.note_live_rows(
+                    realm, [{**r, "source": "upstream"} for r in rows])
                 live = {str(r.get("name") or "") for r in rows}
                 _release({"uid": account.uid})
-                return live, ""
+                return live, "；".join(notes), "upstream"
             except client.UpstreamError as exc:
-                return live, "上游模型清单获取失败（%s），仅返回目录" % exc.message
+                notes.append("上游模型清单获取失败（%s），仅返回目录" % exc.message)
+                return live, "；".join(notes), "snapshot"
             except Exception as exc:  # noqa: BLE001
-                return live, "上游模型清单获取失败：%s" % exc
+                notes.append("上游模型清单获取失败：%s" % exc)
+                return live, "；".join(notes), "snapshot"
 
-        # P1：拉上游模型清单是同步 HTTP，放进线程
-        live_names, note = await asyncio.to_thread(_probe_live)
+        # P1：读客户端 sqlite / 拉上游模型清单都是同步阻塞，放进线程
+        live_names, note, source = await asyncio.to_thread(_probe_live)
 
         entries = []
         for item in catalog.realm_models(realm):
@@ -1382,9 +1412,13 @@ async def list_models(request: Request) -> JSONResponse:
                 "context_window": item.get("context_window") or 0,
                 "max_tokens": item.get("max_tokens") or 0,
                 "model_type": item.get("model_type") or "chat_model",
+                # 模型走哪条通道由目录分组决定（`chat_v3` = 老端点，
+                # `solo_agent` = Agent 通道）。给出来排障时不用再猜。
+                "groups": item.get("groups") or [],
                 "available": (upstream in live_names) if live_names else True,
             })
-        payload = {"object": "list", "data": entries, "realm": realm}
+        payload = {"object": "list", "data": entries, "realm": realm,
+                   "source": source}
         if note:
             payload["note"] = note
         return JSONResponse(payload)

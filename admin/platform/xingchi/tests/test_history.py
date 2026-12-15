@@ -65,8 +65,15 @@ def _multi_round(turns: int) -> list:
 
 
 def _blob_of(item) -> list:
-    """取出折叠消息里的原始条目（断言用）。"""
+    """取出折叠消息里的原始条目（断言用）。
+
+    载荷有两种格式：V2 是逐行 JSONL（`{"chunk":i,"items":[...]}`），
+    V1 是单个 JSON 数组。`history._payload_of` 都认，这里复用它，
+    免得测试和实现对格式各写一份。
+    """
     text = str(item["content"][0]["text"])
+    if "XINGCHI_HISTORY_FOLD_V2" in text:
+        return history._payload_of(item) or []
     return json.loads(text[text.find(history.MARK) + len(history.MARK):])
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import platform
 import sys
 import threading
@@ -52,12 +53,17 @@ def release_url(url: str) -> str:
 
 class UpdateService:
     def __init__(self, base: Path, platform: str | None = None):
-        self.base = base
+        self.base = Path(base)
         self.platform = platform or default_platform()
         if self.platform not in ASSET_SUFFIX:
             raise ValueError("Unsupported update platform")
         self.asset_pattern = "miraihub-{version}-" + ASSET_SUFFIX[self.platform]
-        self.cache = base / f"releases-cache-{self.platform}.json"
+        # 缓存目录只补建一次不够：它可能被系统清理掉（见 `_write_cache`）。
+        try:
+            self.base.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self.cache = self.base / f"releases-cache-{self.platform}.json"
         self.lock = threading.Lock()
         self.releases = []
         self.etag = ""
@@ -80,6 +86,24 @@ class UpdateService:
     def matches_asset(self, release: dict) -> bool:
         expected = self.asset_pattern.format(version=release["tag"].lstrip("vV"))
         return (release.get("asset") or {}).get("name") == expected
+
+    def _write_cache(self, payload: dict) -> None:
+        """写发布清单缓存；**写不进去也不算检查失败**。
+
+        这份缓存只用来「下次少打一次 GitHub」和「托盘启动时先给个旧答案」：
+        目录被系统清理（Windows 存储感知 / 杀软 / 用户手删 `%TEMP%`）、
+        磁盘满、只读挂载都不该让「检查更新」整体报错。以前这里让
+        `[Errno 2] No such file or directory: ...releases-cache-windows.tmp`
+        直接变成 `self.error`，用户看到的就是「检查更新失败：[Errno 2] …」，
+        而其实网络与发布清单全是好的。
+        """
+        try:
+            self.base.mkdir(parents=True, exist_ok=True)
+            atomic_json(self.cache, payload)
+        except OSError as exc:  # 目录被清理 / 只读 / 空间不足
+            logging.getLogger("desktop.updates").debug("更新缓存写入失败（忽略）：%s", exc)
+        except Exception as exc:  # noqa: BLE001 - 缓存不是业务路径
+            logging.getLogger("desktop.updates").debug("更新缓存写入异常（忽略）：%s", exc)
 
     def check(self) -> dict:
         with self.lock:
@@ -110,7 +134,7 @@ class UpdateService:
                                      "checksum": checksum,
                                      "installable": bool(asset and (checksum or digest.startswith("sha256:")))})
                 self.releases = releases
-                atomic_json(self.cache, {"etag": self.etag, "releases": releases})
+                self._write_cache({"etag": self.etag, "releases": releases})
                 self.error = ""
             except urllib.error.HTTPError as exc:
                 if exc.code == 304:
@@ -138,7 +162,7 @@ class UpdateService:
         if len(expected) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected):
             raise ValueError("更新包 SHA256 无效")
         directory = self.base / "updates"
-        directory.mkdir(exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
         target = directory / f"{int(release_id)}.exe"
         partial = target.with_suffix(".part")
         try:

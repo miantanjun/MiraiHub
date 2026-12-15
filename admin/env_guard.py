@@ -63,6 +63,21 @@ PROD_BLOCKED_PREFIXES: tuple[str, ...] = (
     "/api/accounts/refresh-local",
 )
 
+#: 「本机登录态」一族（扫描 / 导入 / 注入）。
+#:
+#: 单独拎出来的原因：这一族**不是**「任意路径读写」，它的作用域只有本机客户端的
+#: 登录态目录 —— 而单机自用 / 内网转发的部署里，管理员本人就是要靠它导号。
+#: 生产仍然默认关闭（`ADMIN_ALLOW_LOCAL_SCAN=1` 才放行），但关闭时控制台必须
+#: **把按钮禁掉并说明原因**，而不是让用户点出一个 `{"detail":"Not Found"}`：
+#: 2026-12-02 用户报的就是「workbuddy 平台扫描本机 → 扫描本机失败：Not Found」。
+LOCAL_SCAN_PREFIXES: tuple[str, ...] = (
+    "/api/accounts/scan-local",
+    "/api/accounts/import-local",
+    "/api/accounts/refresh-local",
+)
+#: 带 id 的「注入本机客户端」（`/api/<平台>/accounts/{id}/inject`、`/api/accounts/{id}/inject`）。
+LOCAL_SCAN_SUFFIXES: tuple[str, ...] = ("/inject",)
+
 #: 生产禁止的后缀型路径（正则风格的通配由调用方展开）。
 PROD_BLOCKED_SUFFIXES: tuple[str, ...] = (
     "/inject",
@@ -75,6 +90,46 @@ PROD_BLOCKED_SUFFIXES: tuple[str, ...] = (
 )
 
 
+def is_local_scan_path(path: str) -> bool:
+    """该路径属于「本机登录态」一族（扫描 / 导入 / 注入）吗。"""
+    p = (path or "").rstrip("/") or "/"
+    for prefix in LOCAL_SCAN_PREFIXES:
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    return any(p.endswith(suffix) for suffix in LOCAL_SCAN_SUFFIXES)
+
+
+def local_scan_allowed() -> bool:
+    """本机扫描 / 导入 / 注入是否可用。
+
+    规则（按优先级）：
+
+      1. 非 prod —— 恒可用（本地开发 / 桌面壳 / 安卓壳）。
+      2. `ADMIN_ALLOW_LOCAL_SCAN=1` —— 运维显式放行。**只放行这一族**，
+         `/api/app-source/*`、`/api/maintenance/restore|restart`、
+         `/api/client-paths/*` 仍然 404。
+      3. 其它（含以 prod 跑的普通服务）—— 关闭。
+
+    为什么需要第 2 条：把整站降级成 `APP_ENV=dev` 才能「扫描本机」，代价是
+    连带放开 app-source（任意目录递归读）/ restore（覆盖库）/ restart（自杀）
+    —— 用户为了导一个号而拆掉三把锁。这个开关让「单机自用 + 反代对外」的
+    部署只放开真正需要的那一把。
+    """
+    if not IS_PROD:
+        return True
+    return _env_flag("ADMIN_ALLOW_LOCAL_SCAN")
+
+
+def local_scan_blocked_reason() -> str:
+    """本机扫描不可用时的**人话**原因（控制台把它显示在禁用按钮的 tooltip 里）。"""
+    if local_scan_allowed():
+        return ""
+    return ("当前部署为 APP_ENV=prod，本机扫描 / 导入 / 注入默认关闭"
+            "（它读的是宿主机上客户端登录态目录）。"
+            "单机自用需要该功能时，在 .env 里设 ADMIN_ALLOW_LOCAL_SCAN=1 并重启服务；"
+            "其余高危接口仍然保持 404。")
+
+
 def is_prod_blocked(path: str) -> bool:
     """该请求路径在生产是否必须返回 404。
 
@@ -84,6 +139,9 @@ def is_prod_blocked(path: str) -> bool:
     if not IS_PROD:
         return False
     p = (path or "").rstrip("/") or "/"
+    if is_local_scan_path(p) and local_scan_allowed():
+        # 显式放行的「本机登录态」一族：交给路由正常处理。
+        return False
     for prefix in PROD_BLOCKED_PREFIXES:
         if p == prefix or p.startswith(prefix + "/"):
             return True
@@ -190,11 +248,29 @@ def assert_boot_policy() -> None:
         # ADMIN_DOCKER_PORTMAP_LOOPBACK=1（compose 文件里写死），漏配
         # 仍然拒绝启动 —— 宁可 502 也不裸奔。
         docker_loopback = _env_flag("ADMIN_DOCKER_PORTMAP_LOOPBACK")
-        if not (docker_loopback and host in ("0.0.0.0", "::")):
+        # 第三条路：**绑到本机某张网卡的具体地址**（内网 192.168.x.x / 10.x.x.x）。
+        #
+        # 这是「局域网里别的机器要连 /v1」最正当的形态：不是 0.0.0.0（全网卡），
+        # 只在这一张网卡上监听。校验仍然是「这个地址确实是本机的」，随便填一个
+        # 不存在的地址会 bind 失败，而不是被静默放行。
+        #
+        # 2026-12-02 报障：`http://192.168.0.155:8790/v1` 打不开 —— 根因就是
+        # ADMIN_HOST 还是 127.0.0.1，端口只在回环上；而 prod 的启动校验又只认
+        # 「回环」或「docker 端口映射」，用户要么改 dev、要么改成 0.0.0.0，
+        # 两条路都比实际需要更宽。
+        lan_ok = host in local_bind_addresses()
+        # 第四条路：显式 `ADMIN_ALLOW_LAN=1` + 0.0.0.0（既要本机回环，也要内网）。
+        #
+        # 为什么不复用 docker 那个变量：`ADMIN_DOCKER_PORTMAP_LOOPBACK` 的语义是
+        # 「容器端口只发布到宿主回环」，在裸机 / 内网部署上是**假话**。用一个
+        # 名字对得上的开关，比让运维填一个语义不符的变量好排查。
+        lan_wildcard = _env_flag("ADMIN_ALLOW_LAN") and host in ("0.0.0.0", "::")
+        if not ((docker_loopback and host in ("0.0.0.0", "::")) or lan_ok or lan_wildcard):
             errs.append(
-                f"ADMIN_HOST 必须绑回环（当前 {host or '未设置'}），只允许 nginx 反代；"
-                "容器部署请在 compose 声明 ADMIN_DOCKER_PORTMAP_LOOPBACK=1 "
-                "且端口只发布到宿主 127.0.0.1")
+                f"ADMIN_HOST 必须是回环、本机某张网卡的具体地址，或（局域网/容器）"
+                f"0.0.0.0 + ADMIN_ALLOW_LAN=1；当前 {host or '未设置'}。"
+                "只给内网用时建议直接填本机内网地址（如 192.168.0.155），"
+                "并放行防火墙端口。")
 
     secret = (getattr(s, "JWT_SECRET", "") or "")
     if len(secret) < 32 or secret.startswith("dev-insecure"):
@@ -218,9 +294,47 @@ def assert_boot_policy() -> None:
         errs.append("ADMIN_PASSWORD 仍是 admin123 弱口令")
 
     if errs:
+        # 报错本身就是运维文档：2026-12-04 报障时，容器两秒即退，用户只看到
+        # 这份 traceback，不知道「JOIN_TICKET_SECRET 该从哪来」。所以每条
+        # 修复路径都写进异常文本，`docker logs` 里能直接抄。
         raise RuntimeError(
-            "启动策略校验失败 APP_ENV=prod：\n  - " + "\n  - ".join(errs)
+            "启动策略校验失败 APP_ENV=prod：\n  - " + "\n  - ".join(errs) + "\n"
+            "修复：\n"
+            "  docker 部署：python3 scripts/docker_env.py --write   "
+            "（只补上面这几项，其余 .env 行原样保留；写前备份）\n"
+            "               然后 docker compose up -d --build --force-recreate admin\n"
+            "  裸机 / 反代：把每一项写进 .env 或 systemd 的 Environment=；"
+            "ADMIN_CORS_ORIGINS 至少写一个明确来源（如 https://your.domain），不能是 *"
         )
+
+
+def local_bind_addresses() -> set[str]:
+    """本机所有 IPv4 地址（供 `ADMIN_HOST` 校验「这是不是本机的一张网卡」）。
+
+    用 UDP socket 的 `connect` 技巧枚举：不真的发包，8.8.8.8 只是用来让系统
+    选出「默认出口那张网卡」。拿不到就返回空集合 —— 校验退回「只认回环」，
+    不会因为探测失败而误放行。
+    """
+    addresses: set[str] = {"127.0.0.1"}
+    try:
+        import socket
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 53))
+            addresses.add(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except Exception:  # noqa: BLE001 - 没网也会走到这里
+        pass
+    try:
+        import socket
+
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.add(info[4][0])
+    except Exception:  # noqa: BLE001
+        pass
+    return {item for item in addresses if item and item != "0.0.0.0"}
 
 
 def describe() -> dict:
@@ -229,5 +343,9 @@ def describe() -> dict:
         "app_env": APP_ENV,
         "is_prod": IS_PROD,
         "fs_ops_allowed": fs_ops_allowed(),
+        # 「扫描本机 / 导入本机 / 注入」是否可用。控制台的入口按它显示/禁用，
+        # 别让用户点出一个 404（见 local_scan_blocked_reason）。
+        "local_scan_allowed": local_scan_allowed(),
+        "local_scan_reason": local_scan_blocked_reason(),
         "blocked_prefixes": list(PROD_BLOCKED_PREFIXES) if IS_PROD else [],
     }

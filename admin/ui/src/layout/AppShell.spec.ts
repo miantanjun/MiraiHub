@@ -209,7 +209,9 @@ describe('应用外壳', () => {
       expect(active.text()).toBe(page.group)
       expect(document.title).toBe(page.title + ' · MiraiHub')
     }
-  }, 20000)
+    // 25 个页面是**串行** mount + 动态 import；满载并行跑满时 20s 会踩线超时
+    // （实测 20306ms 被判失败，单独跑却能过）。这里放宽到 60s：只放宽上限，不放宽断言。
+  }, 60000)
 
   it('同组页签只在该组多于 1 页时出现，点击可切换', async () => {
     const { router, wrapper } = await mountShell(1440)

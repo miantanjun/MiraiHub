@@ -29,8 +29,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
-import pathlib
 import threading
 import time
 import uuid
@@ -48,23 +46,26 @@ from admin.platform.xingchi.core.endpoints import MODEL_SLUGS, PUBLIC
 from admin.platform.xingchi.services import accounts as xingchi_accounts
 from admin.platform.xingchi.services import history as xingchi_history
 from admin.platform.xingchi.services import history_repair as xingchi_repair
-from admin.platform.xingchi.services import tool_align as xingchi_tool_align
 
 logger = logging.getLogger("admin.platform.xingchi.gateway")
 
 STORAGE = xingchi_accounts.PLATFORM
 
-#: 单次请求最多换几个号。
+#: 每个请求最多换几个号。
 #:
-#: ⚠️ 原来固定 3。号池 8 个号时，**前 3 个不可用就放弃**，剩下 5 个好号根本
-#: 没被试过 —— 2026-12-14 线上的形状正是「4 个余额耗尽 + 4 个缓存暂停」，
-#: 3 次必然全落空，客户端看到的就是 `exceeded retry limit, last status: 403/429`。
+#: 原来固定 3：号池 8 个号时，**前 3 个都不可用就放弃**，剩下 5 个好号
+#: 根本没被试过 —— 2026-12-14 线上就是这个形状（4 个耗尽 + 4 个暂停，
+#: 客户端连试 5 次全部落空，报 `exceeded retry limit, last status: 429`）。
+#:
+#: 但**不能无脑调大**：`MAX_ATTEMPTS` 与 `GATEWAY_TIMEOUT=900s` 是绑定关系
+#: （90s × 次数 必须留余量）。所以改为**两条限制同时生效**：
+#:   · 最多 `MAX_ATTEMPTS` 个号；
+#:   · 且累计耗时不超过 `ATTEMPT_TIME_BUDGET`。
+#: 快速失败（429/403/402 都是秒级返回）就能多试几个号；
+#: 慢超时（真 90s 卡死）仍然只试 2~3 个就收，不会把网关总时限撑破。
 MAX_ATTEMPTS = 8
 
-#: 换号重试的总时间预算（秒）。`MAX_ATTEMPTS` 不能无脑调大：它与
-#: `GATEWAY_TIMEOUT`（900s）绑定，一次卡死的上游读超时是 90s，8 次就是 720s。
-#: 所以两条限制同时生效 —— 快失败（401/403/429 都是秒回）受次数限制，
-#: 慢超时受时间预算限制（420s ≈ 4 个真正的 90s 超时）。
+#: 换号重试的累计时间上限（秒）。`900s` 总时限里给正常转发留足余量。
 ATTEMPT_TIME_BUDGET = 420.0
 
 #: 星驰 Claude 模型要求在 body 里带 Claude Code 的官方身份声明，否则 403
@@ -156,6 +157,43 @@ def _degrade_effort(exc: client.UpstreamError, body: dict) -> dict | None:
     return out
 
 
+#: 上游「路由环回」错误的特征词。
+#: 2026-12-14 22:41 现场：
+#:   星驰上游拒绝请求（HTTP 400）：loop detected: request looped back
+#:   from upstream ext-channel#19(sub2.congmingai.com)
+#: `ext-channel#N(域名)` 是星驰自己的外接渠道编号，环回发生在它自己的
+#: 分销链路里 —— 请求从星驰发出，绕一圈又回到星驰自己，它检测到之后回 400。
+_LOOP_HINTS = ("loop detected", "looped back", "request_loop_detected")
+
+
+def _is_upstream_loop(exc: client.UpstreamError) -> bool:
+    """这条 400 是「上游路由环回」还是「请求本身有问题」？
+
+    ## 为什么必须区别对待（2026-12-14 用户反馈：一报错任务就停）
+
+    `_attempt` / `_stream_attempt` 对 400/422 的处理是**直接 break**，
+    理由是「4xx 是请求体有问题，换号解决不了」—— 这对绝大多数 400 成立。
+    但 `loop detected` 不成立：它跟请求内容无关，是星驰把请求路由到
+    `ext-channel#19` 之后绕回自己，下一次调度换个渠道就可能正常。
+
+    线上实测（22:41:29→22:42:24，36 秒内 6 次）：全是同一个 Codex 会话
+    在重发，中间**没有一次 200**，因为网关每次都直接 break 掉、没有换号
+    重试，Codex 只能自己硬撞。用户看到的就是「任务马上停下」。
+
+    判定看 `code` 或 detail/message 里的特征词。命中则走「换号重试」，
+    并且**不记失败**（`_note_failure` 的 kind=request 分支本来也不扣分，
+    但这里要的是「别 break」）。
+    """
+    if not exc:
+        return False
+    code = str(getattr(exc, "code", "") or "").lower()
+    text = ("%s %s" % (getattr(exc, "detail", "") or "",
+                       getattr(exc, "message", "") or "")).lower()
+    if "request_loop" in code:
+        return True
+    return any(hint in text for hint in _LOOP_HINTS)
+
+
 def _select_for_model(db, request, key, model: str, exclude: set[int],
                       sticky_key: str = ""):
     """按模型分组选号：把不支持该模型的 key 预先排除。
@@ -244,57 +282,6 @@ def _bind_sticky(sticky_key: str, account) -> None:
     except Exception:  # noqa: BLE001
         pass
 
-
-def _unbind_sticky(sticky_key: str) -> None:
-    """解绑会话：本次落到的号「一请求就泛化 400」，下一轮别再粘回同一个坑。
-
-    星驰的泛化 400 是**池内某个账号坏了**（见 client.is_generic_upstream）。
-    会话粘性会把这个坏号钉死在一段对话上：一轮失败后不解绑，之后每轮都先
-    回到它、每轮都 400，用户看到的就是「同一个会话突然永久报错」。
-    """
-    if not sticky_key:
-        return
-    try:
-        from admin.pool import POOL
-        POOL.sticky.unbind(sticky_key)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-#: 泛化 400 的现场保留几份（排查「到底哪个字段被拒」必须有原始 body）。
-#: 星驰这类 400 不带错误码，日志里只有一句文案，事后无论怎么推都推不出来。
-_DUMP_SLOTS = 4
-_DUMP_MAX_BYTES = 24 * 1024 * 1024
-
-
-def _dump_failed_body(body: dict, exc, model: str) -> None:
-    """把被泛化 400 拒掉的 body 存一份（轮转 4 个槽，不删文件、不涨盘）。
-
-    只在这个错误类上写盘：正常请求零开销。开关 `XINGCHI_DUMP_400=0` 可关。
-    """
-    if str(os.getenv("XINGCHI_DUMP_400") or "1").strip().lower() in (
-            "0", "false", "off", "no"):
-        return
-    try:
-        payload = json.dumps({"meta": {
-            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "model": model,
-            "status": getattr(exc, "status", 0),
-            "kind": getattr(exc, "kind", ""),
-            "code": getattr(exc, "code", ""),
-            "message": str(getattr(exc, "message", ""))[:400],
-            "detail": str(getattr(exc, "detail", ""))[:800],
-        }, "body": body}, ensure_ascii=False)
-        if len(payload) > _DUMP_MAX_BYTES:
-            return
-        folder = pathlib.Path(__file__).resolve().parents[3] / "logs" / "xingchi-400"
-        folder.mkdir(parents=True, exist_ok=True)
-        slot = int(time.time()) % _DUMP_SLOTS
-        (folder / ("dump-%d.json" % slot)).write_text(payload, encoding="utf-8")
-        logger.info("XingChi 400 现场已存：%s", folder / ("dump-%d.json" % slot))
-    except Exception:  # noqa: BLE001 - 诊断落盘失败绝不能影响主流程
-        pass
-
 PATHS = frozenset({
     "/v1/chat/completions",
     "/v1/responses",
@@ -333,22 +320,12 @@ def _client_ip(request) -> str:
 
 def _fail(exc: client.UpstreamError) -> JSONResponse:
     status = exc.status if 400 <= exc.status <= 599 else 502
-    # 400/422 不记账，日志里看不到；至少留一行，否则「客户端说 400」无从查证。
-    # `detail` 是上游原文（已脱敏）—— 星驰的泛化 400 只有一句文案，
-    # 不看原文永远分不清是「body 写错」还是「它的号池坏了」。
-    logger.warning("XingChi 上游失败 | status=%s code=%s kind=%s | %s | detail=%s",
-                   exc.status, exc.code, exc.kind, str(exc.message)[:240],
-                   str(exc.detail or "")[:400])
-    code = exc.code
-    if client.is_generic_upstream(exc):
-        # 池内账号故障是**瞬时**状态：整池都试过还不行就回 503，让客户端
-        # （Codex / Claude Code）按可重试处理；原样回 400 会被当成「请求写错」，
-        # 客户端直接放弃并弹「local proxy failed」。
-        status = 503
-        code = code or "xingchi_upstream_unavailable"
+    # 400/422 不记账，日志里看不到；至少留一行，否则「客户端说 400」无从查证
+    logger.warning("XingChi 上游失败 | status=%s code=%s kind=%s | %s",
+                   exc.status, exc.code, exc.kind, str(exc.message)[:240])
     return JSONResponse(
         {"error": {"message": exc.message, "type": exc.kind,
-                   "code": code}},
+                   "code": exc.code}},
         status_code=status)
 
 
@@ -384,9 +361,6 @@ def _log_shape(path: str, body: dict) -> None:
 
 def anthropic_fail(exc: client.UpstreamError) -> JSONResponse:
     status = exc.status if 400 <= exc.status <= 599 else 502
-    if client.is_generic_upstream(exc):
-        # 与 `_fail` 同口径：池内账号故障是瞬时的，回 503 让客户端重试
-        status = 503
     return JSONResponse({"type": "error",
                          "error": {"type": exc.kind, "message": exc.message}},
                         status_code=status)
@@ -911,30 +885,37 @@ def _responses_passthrough(upstream, holder: dict | None = None):
 #: 600 秒。4 把 Key 全被冷却 ⇒ 下一个请求直接 `no_available_account` 503，
 #: 客户端不停重试 —— 用户看到的「一堆 503 秒回」有一半是我们自己造出来的。
 #:
-#: 所以星驰侧**关掉除 `rate` 以外的报错冷却与错误计数**：`upstream` / `auth`
-#: 一次失败只把**当前这个请求**换到下一个号（`exclude` 是本请求内的局部集合，
-#: 天然隔离），不影响下一次请求的选号。
+#: 所以星驰侧**统一关掉报错冷却与错误计数**：一次失败只把**当前这个请求**
+#: 换到下一个号（`exclude` 是本请求内的局部集合，天然隔离），
+#: 不影响下一次请求的选号。真·Key 失效（401/403）也不冷却 ——
+#: 多试几把 Key 也就多花几秒，比「整池真空」好。
 #:
-#: ## ⚠️ 但 `rate` 必须冷却，否则客户端必然「重试上限」
+#: ⚠️ 但 **`rate` 必须冷却**（2026-12-14 线上）：
 #:
-#: 星驰的 `429` / `403 openai_low_cache_paused` 是**账号级的持续状态**
-#: （缓存命中率低于门槛，窗口期几十分钟到几小时），不是瞬时限流。不写
-#: `cool_until` 的后果：
-#:   1. 本请求内 `exclude` 挡得住 → 看起来正常；
-#:   2. **下一个请求重新选号，又把同一个被暂停的号选中**；
-#:   3. 客户端连试 5 次 → 全撞同一批死号 → `exceeded retry limit`。
-#: 2026-12-14 线上就是这么栽的（当时这里是空集）。
+#: 星驰对缓存命中率过低的号回 `429 openai_low_cache_paused`，这是
+#: **账号级的持续状态**（窗口期几十分钟到几小时），不是瞬时限流。
+#: 原来这里不带它，`_note_failure` 只留痕、不写 `cool_until`，于是：
+#:
+#:   · 本请求内 `exclude` 能挡住重试 → 看起来没问题；
+#:   · **下一个请求重新选号，又把同一个被暂停的号选中** → 再 429 →
+#:     客户端连续重试 5 次全部撞上同一批死号 →
+#:     最终对外表现为 `exceeded retry limit, last status: 429`。
+#:
+#: 冷却 600 秒（与其它平台的普通冷却一致）足以让被暂停的号退出一段时间，
+#: 又不会把「只是瞬时 429」的号判死；`cool_until` 到期自动回池。
 ERR_COOLDOWN_KINDS: frozenset[str] = frozenset({"rate"})
 
-#: 星驰的 `gpt-6.1-sol` / `gpt-6.3-astra` **只受理流式请求**：`stream` 缺省或
-#: false 时上游直接 400（`kind=request`，不可重试）。2026-12-08 / 12-13 两次实测：
-#: 同一份 body 加 `stream:true` 立刻正常，去掉就 400；`/v1/responses` 与
+#: 星驰的 GPT 系模型**只受理流式请求**：`stream` 缺省或 false 时上游直接
+#: 400（`kind=request`，不可重试）。2026-12-08 实测：同一份 body 加
+#: `stream:true` 立刻正常，去掉就 400；`/v1/responses` 与
 #: `/v1/chat/completions` 两个入口表现一致。
 #: ⇒ 客户端要非流式时**不能把 stream=false 透传上去**，必须上游开流再聚合。
 #:
-#: ⚠️ 漏登记的后果极隐蔽：上游只回一句 `{"error":{"message":"Upstream request failed"}}`，
-#: 连 model 都不提，看上去像号坏了 —— 2026-12-14 就是靠"同 body 换 key 也 400"
-#: 才把这条和"坏号"区分开。星驰 GPT 系新模型接入时先实测非流式，再决定要不要加。
+#: 2026-12-13 追加 `gpt-6.3-astra`：同日实测非流式返回
+#: `400 {"message":"Upstream request failed","type":"upstream_error"}`，
+#: 改 `stream:true` 立刻 200 —— 与 gpt-6.1-sol 完全同款。
+#: 漏登记的后果是「客户端只想拿一次性结果，却收到一个没有上下文的 400」，
+#: 从错误文案完全看不出真实原因（上游连 model 都没提），排障成本极高。
 STREAM_ONLY_MODELS: frozenset[str] = frozenset({"gpt-6.1-sol", "gpt-6.3-astra"})
 
 
@@ -984,22 +965,41 @@ async def _aggregate_responses_stream(resp) -> dict:
 
 
 def _note_failure(db, account, exc: client.UpstreamError, model: str) -> None:
-    """星驰专用失败记账：`quota` 走降级窗口把它摘出候选集，其余只留痕。
+    """星驰专用失败记账：不加错误计数、不冷却（额度类除外）。
 
-    ⚠️ 只做分类不摘号是不够的（2026-12-14 实测）：4 个余额耗尽的号没有任何
-    标记、`balance_remain` 还留着旧正数 ⇒ **每轮都重新选中它 → 403 → 再选**，
-    无限循环；用户看到的却是「星驰 API Key 无效或已过期」（因为 403 被判成
-    auth）。`zero_balance=True` 交给 `shared.note_failure` 的既有语义：
+    ## 真封号（USER_INACTIVE）即时限制
 
-      · `balance_total > 0` 而余额耗尽 → 只写 `degrade_until = now + 30min`
-        （**可恢复**隔离，不动余额这种事实数据）；
-      · 没有配额痕迹 → 才真把余额写 0。
+    上游明确回 `USER_INACTIVE` / `User account is not active` 时，这不是
+    凭证失效也不是瞬时抖动 —— 是站点把这个号禁用了。只记一次失败冷却
+    会让它过一会儿又回到候选池、每次被选中都白撞 401 并拖慢整条请求。
+    所以这里直接把它标成 disabled（ban_kind/ban_at/ban_reason 留证），
+    后续选号（status == active）立刻排除它，不再重试。
 
-    绝对不要在这里直接清零：2026-11-09 一次瞬时 402 清零，几十个号被永久
-    摘出，用户看到「所有账号积分已用尽」。
+    ## 为什么 `quota` 必须 `zero_balance=True`（2026-12-14 线上）
+
+    原来这里固定 `zero_balance=False`、`ERR_COOLDOWN_KINDS` 还是空集，
+    于是**余额已耗尽的号没有任何标记**：`balance_remain` 保留导入时的
+    旧正数（实测 114/131/266/276，而 `balance_synced_at` 全是 NULL，
+    即从未同步过），选号条件 `balance_remain > 0 OR IS NULL` 一直放行它，
+    每次轮到它就 403 一次。用户看到的就是「codex 又报 403」。
+
+    `note_failure` 的 `zero_balance` 语义正好对症：写 0 等于把它摘出
+    候选集，但**不动凭证、不封号**；下一次余额同步 / 签到
+    `apply_quota` 会把真实数字写回来，号自动回池，不需要人工解禁。
+    而且它对「`balance_total > 0` 但 `remain` 已是 0」的情况走
+    **降级窗口**（`QUOTA_DEGRADE_SECONDS`=30 分钟）而非永久清零，
+    避免一次瞬时 402 就把号判死。
     """
-    code = str(getattr(exc, "code", "") or "")
-    quota_hit = exc.kind == "quota" or code == "INSUFFICIENT_BALANCE"
+    if xingchi_accounts.is_user_inactive_error(exc):
+        detail = " ".join(str(part) for part in (
+            exc.code, exc.message, exc.detail) if part)
+        xingchi_accounts.mark_site_banned(
+            db, account, detail=detail,
+            reason="USER_INACTIVE 星驰站点已禁用该账号")
+        logger.warning("XingChi 真封号（USER_INACTIVE）已即时停用 acc=%s",
+                       getattr(account, "id", "?"))
+        return
+    quota_hit = exc.kind == "quota" or str(exc.code or "") == "INSUFFICIENT_BALANCE"
     shared.note_failure(
         db, account, kind=exc.kind, detail=exc.detail or exc.message,
         status=exc.status, model=model, public_platform=PUBLIC,
@@ -1021,8 +1021,7 @@ def _attempt(db, request, key, body: dict, realm: str, sticky_key: str = ""):
     packed = 0
     budget_start = time.perf_counter()
     for _ in range(MAX_ATTEMPTS):
-        # 与次数限制并行的时间闸门：慢超时（上游卡 90s）时 8 次会撞穿总超时，
-        # 只能靠预算收手（见 ATTEMPT_TIME_BUDGET）。
+        # 时间预算：快速失败（秒级）能多试几个号；慢超时提前收手。
         if time.perf_counter() - budget_start > ATTEMPT_TIME_BUDGET:
             logger.warning("XingChi 换号重试超出时间预算 %.0fs，停止重试",
                            ATTEMPT_TIME_BUDGET)
@@ -1052,7 +1051,8 @@ def _attempt(db, request, key, body: dict, realm: str, sticky_key: str = ""):
                                exc.message)
                 body = tuned
                 continue
-            tight = xingchi_history.tighten(exc.message, body, status=exc.status)
+            tight = xingchi_history.tighten(exc.message, body,
+                                            status=exc.status)
             if tight is not None and packed < 2:
                 # 撞「会话轮次上限」：不是号的问题，按上游报的轮数再折一次
                 packed += 1
@@ -1073,12 +1073,18 @@ def _attempt(db, request, key, body: dict, realm: str, sticky_key: str = ""):
                                exc.status)
                 last_error = exc
                 break
-            if client.is_generic_upstream(exc):
-                # 同 `_forward_stream`：泛化 400 是号的问题，解绑 + 换号。
-                _unbind_sticky(sticky_key)
-                _dump_failed_body(body, exc, model)
-                logger.warning("XingChi 泛化 400（池内账号故障）acc=%s，换号重试",
-                               account.id)
+            # 上游路由环回：跟请求内容、跟这个号都无关，是星驰自己把请求
+            # 路由到 ext-channel 之后绕回了自己。换号就能躲过。
+            # ⚠️ 必须放在 `_note_failure` 之前（与上面 pool_empty/edge_401
+            #    同一条理由）：先记账再重试，会把这个号写成「最后失败原因
+            #    = 路由环回」，虽然 kind=request 不扣分不冷却，但 `last_err_at`
+            #    和哨兵上报都被无谓污染。
+            if _is_upstream_loop(exc):
+                last_error = exc
+                exclude.add(account.id)
+                logger.warning("XingChi 上游路由环回，换号重试（已试 %s 个号）",
+                               len(exclude))
+                continue
             _note_failure(db, account, exc, model)
             last_error = exc
             exclude.add(account.id)
@@ -1156,27 +1162,6 @@ def _attempt_with_session(request, body: dict, realm: str,
         db.close()
 
 
-def _prepare_body(body: dict) -> dict:
-    """请求体的全部 CPU 预处理：`repair → align → canonicalize_ids → pack`。
-
-    ⚠️ 顺序是契约，别调换：
-      * `repair` 先修坏掉的 `encrypted_content`，否则后面的遍历都在读垃圾；
-      * `align` 把「历史里引用了当前 tools 未声明」的调用降级成文本，
-        Codex 换过工具集后几乎每轮都有，上游对这种历史整条 400；
-      * `canonicalize_ids` 必须在 `pack` **之前** —— 折叠会把条目封进新的
-        message，进去之后 id 就无关了；
-      * `pack` 最后，按上游的「轮次」口径折叠历史。
-
-    ⚠️ 这四步都是纯 CPU：Codex 全量重放时 body p90 137 MiB，任何一步在事件
-    循环线程上跑几秒，整站就没响应（healthz 也会被拖死）。调用方一律用
-    `asyncio.to_thread(_prepare_body, body)`。
-    """
-    body, _ = xingchi_repair.repair(body)
-    body, _ = xingchi_tool_align.align(body)
-    body = xingchi_history.canonicalize_ids(body)
-    return xingchi_history.pack(body)
-
-
 async def _forward(body: dict, request) -> tuple[dict, Any, float, Any]:
     """非流式：选号 + 调用 + 收尾，返回 (result, account, started, key)。
 
@@ -1185,8 +1170,14 @@ async def _forward(body: dict, request) -> tuple[dict, Any, float, Any]:
     """
     # 会话键必须在修 encrypted_content / 折叠之前算（见 _sticky_key 注释）
     sticky_key = _sticky_key(body)
-    # repair / align / id 规范化 / 折叠：纯 CPU，进线程（见 _prepare_body）
-    body = await asyncio.to_thread(_prepare_body, body)
+    # Codex 子代理会把纯文本塞进 encrypted_content：上游一律当 Fernet 解，
+    # 解不开就整条请求 400。只修「不是真密文」的那些，真密文原样保留。
+    body, _ = xingchi_repair.repair(body)
+    # 消息 id 规范化**必须在折叠之前**：折叠会把条目封进一条新 message，
+    # 之后的 id 已经无关；而缓存前缀看的是折叠前的原始条目字节。
+    body = xingchi_history.canonicalize_ids(body)
+    # 星驰按请求体数「会话轮次」，历史太长会被 400 拒（见 services/history.py）
+    body = xingchi_history.pack(body)
     realm = _realm(request)
     # 选号 + 建连 + 读完整响应全程同步：留在事件循环上就是
     # 「一次上游卡顿，全站停摆」，必须进工作线程。
@@ -1203,10 +1194,14 @@ async def _forward_stream(body: dict, request, *, chat_relay: bool,
     """
     from admin.db import SessionLocal
 
-    # 同 `_forward`：会话键先于预处理先生成
+    # 同 `_forward`：会话键先于折叠先生成
     sticky_key = _sticky_key(body)
-    # 同 `_forward`：repair / align / id 规范化 / 折叠统一进线程
-    body = await asyncio.to_thread(_prepare_body, body)
+    # 同 `_forward`：先修坏掉的 encrypted_content，再折叠历史
+    body, _ = xingchi_repair.repair(body)
+    # 同 `_forward`：先把消息 id 换成内容派生的稳定值
+    body = xingchi_history.canonicalize_ids(body)
+    # 避免撞「会话轮次上限」（见 services/history.py）
+    body = xingchi_history.pack(body)
     realm = _realm(request)
     db = SessionLocal()
     key = shared.authenticate(db, request, platform=PUBLIC)
@@ -1220,7 +1215,7 @@ async def _forward_stream(body: dict, request, *, chat_relay: bool,
     packed = 0
     budget_start = time.perf_counter()
     for _ in range(MAX_ATTEMPTS):
-        # 同 `_attempt`：慢超时靠时间预算收手，快失败靠次数
+        # 与 `_attempt` 同一条时间预算（见 MAX_ATTEMPTS 注释）
         if time.perf_counter() - budget_start > ATTEMPT_TIME_BUDGET:
             logger.warning("XingChi 流式换号重试超出时间预算 %.0fs，停止重试",
                            ATTEMPT_TIME_BUDGET)
@@ -1256,7 +1251,8 @@ async def _forward_stream(body: dict, request, *, chat_relay: bool,
                                exc.message)
                 body = tuned
                 continue
-            tight = xingchi_history.tighten(exc.message, body, status=exc.status)
+            tight = xingchi_history.tighten(exc.message, body,
+                                            status=exc.status)
             if tight is not None and packed < 2:
                 packed += 1
                 logger.warning("XingChi 流式会话轮次超限（%s），收紧历史后重试",
@@ -1274,14 +1270,13 @@ async def _forward_stream(body: dict, request, *, chat_relay: bool,
                                exc.status)
                 last_error = exc
                 break
-            if client.is_generic_upstream(exc):
-                # 「Upstream request failed」= 这个号在上游那边的会话坏了：
-                # 换号能过。先解绑会话（否则下一轮还粘回这个坏号）、留现场、
-                # 再让 exclude 把它排掉继续试下一个号。
-                _unbind_sticky(sticky_key)
-                _dump_failed_body(body, exc, model)
-                logger.warning("XingChi 泛化 400（池内账号故障）acc=%s，换号重试",
-                               account.id)
+            # 与非流式同口径：上游路由环回换号重试，且不记账（见 _attempt 注释）。
+            if _is_upstream_loop(exc):
+                last_error = exc
+                exclude.add(account.id)
+                logger.warning("XingChi 流式上游路由环回，换号重试（已试 %s 个号）",
+                               len(exclude))
+                continue
             await asyncio.to_thread(_note_failure, db, account, exc, model)
             last_error = exc
             exclude.add(account.id)
@@ -1576,6 +1571,19 @@ async def messages(request: Request):
         if getattr(inner, "status_code", 200) >= 400:
             return inner
         return bridge.anthropic_stream_relay(inner, model, prefix="xingchi")
+    # 同 `responses` / `chat_completions`：上游只受理流式的模型（两款 GPT），
+    # 透传 stream=false 会被上游 400 打回，客户端只能看到「上游拒绝」。
+    if _needs_upstream_stream(model):
+        streamed = await _forward_stream(dict(responses_body, stream=True),
+                                         request, chat_relay=False, model=model)
+        if not isinstance(streamed, StreamingResponse):
+            return streamed          # _fail() 已经给出真实状态码
+        try:
+            result = await _aggregate_responses_stream(streamed)
+            return JSONResponse(
+                bridge.openai_to_anthropic(_responses_to_chat(result, model), model))
+        except client.UpstreamError as exc:
+            return anthropic_fail(exc)
     try:
         result, account, started, key = await _forward(responses_body, request)
         chat = _responses_to_chat(result, model)
