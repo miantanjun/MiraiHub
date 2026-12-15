@@ -318,7 +318,7 @@ async function exportFiltered(): Promise<void> {
     toast.warning(t('page.accounts.exportEmpty'))
     return
   }
-  await startExport({ ids: rows.map((row) => row.id), format: 'raw' })
+  await startExport({ ids: rows.map((row) => row.id), format: 'backup' })
 }
 
 /* ------------------------------------------------------------------ *

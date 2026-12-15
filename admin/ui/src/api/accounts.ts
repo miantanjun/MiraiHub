@@ -298,7 +298,9 @@ export function catTravelBatchAsync(): Promise<AccountJobSnapshot> {
 
 export interface ExportRequest {
   ids?: number[]
-  format?: 'raw' | 'client'
+  // 与后端 ExportAsyncIn.format 的 Literal 对齐：backup / client。
+  // 之前这里写的是 'raw'，发出去必然 422（导出失败的根因）。
+  format?: 'backup' | 'client'
   include_disabled?: boolean
   all_platforms?: boolean
   status?: 'active' | 'disabled'
