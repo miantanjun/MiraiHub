@@ -76,6 +76,8 @@ export interface ImportPreviewRow {
   valid: boolean
   reason: string
   selected: boolean
+  /** 来源文件名（从「选择文件」导入时才有；粘贴行为空）。 */
+  file?: string
 }
 
 export interface ImportParseResult {
@@ -135,6 +137,17 @@ export interface AuthFlowSpec {
   send?: { path: string; body: (form: PhoneForm, session: Record<string, unknown>) => Record<string, unknown> }
   /** 提交验证码（成功后账号入池）。 */
   verify?: { path: string; body: (form: PhoneForm, session: Record<string, unknown>) => Record<string, unknown> }
+  /**
+   * 手机号关联多个账号时的选择提交。
+   *
+   * 一个手机号可能同时挂着个人号与企业号，上游默认回第一个（往往是企业号）——
+   * 替用户选等于偷偷把号加进某个租户。所以 verify 返回 `needs_account` 时
+   * 必须让用户在这里选一次，`index` 就是 verify 回执里 `accounts[].index`。
+   */
+  select?: {
+    path: string
+    body: (form: PhoneForm, session: Record<string, unknown>, index: number) => Record<string, unknown>
+  }
   /** 浏览器授权：发起。 */
   begin?: {
     path: string
@@ -164,6 +177,24 @@ export interface AuthFlowSpec {
     path: string
     body?: () => Record<string, unknown>
   }
+  /**
+   * 浏览器授权：取消（可选）。
+   *
+   * 声明了就在「关抽屉 / 换方式 / 重新发起」时调一次，让服务端立刻收掉会话
+   * （浏览器进程、上游连接池都是一个会话一份）。没声明就只能靠服务端 TTL。
+   */
+  cancel?: {
+    path: string
+    query?: (session: Record<string, unknown>) => Query
+    body?: (session: Record<string, unknown>) => Record<string, unknown>
+  }
+  /**
+   * 发起授权后，前端要不要自己 `window.open` 登录地址。
+   *
+   * 服务端自己开了独立浏览器（回执 `opened: true`）时必须为 false，
+   * 否则会多弹一个默认浏览器标签页。
+   */
+  autoOpenUrl?: boolean
 }
 
 export interface AuthFallbackForm {
@@ -193,6 +224,11 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
     verify: {
       path: '/api/login/verify',
       body: (form, session) => ({ sid: String(session.sid || ''), code: form.code }),
+    },
+    // 多账号（个人号 + 企业号）时必须让用户选，不能吃上游默认的第一个。
+    select: {
+      path: '/api/login/select',
+      body: (_form, session, index) => ({ sid: String(session.sid || ''), index }),
     },
   },
   // Loomy：手机号 + 验证码（老号直接登录、新号需要补密码）
@@ -284,6 +320,24 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
     poll: { path: '/api/codar/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
     fallback: { kind: 'password', path: '/api/codar/auth/password', body: (form) => ({ username: form.username.trim(), password: form.password }) },
   },
+  bohrium: {
+    kind: 'browser',
+    // 服务端起一个独立 profile 的 Edge/Chrome（带调试端口），poll 用 CDP 读
+    // Cookie 里的 brmToken；登录成功后服务端直接写号池，前端判定 authorized。
+    begin: { path: '/api/bohrium/auth/start' },
+    poll: {
+      path: '/api/bohrium/auth/poll',
+      query: (session) => ({
+        session: String(session.session || session.auth_id || session.id || ''),
+      }),
+    },
+    cancel: {
+      path: '/api/bohrium/auth/cancel',
+      query: (session) => ({ session: String(session.session || '') }),
+    },
+    // 服务端已经弹了独立浏览器窗口：前端不要再开标签页。
+    autoOpenUrl: false,
+  },
 }
 
 /** 平台 id 归一：trae-cn → trae（授权流程按落库平台登记）。 */
@@ -308,40 +362,86 @@ export function flowOf(spec: PlatformAddSpec | null | undefined): AuthFlowSpec |
  *   · 扫描本机：只在 supports_local_scan 为真时出现（服务端读本机登录目录）；
  *   · import-only 平台（auth_mode）不显示授权类入口，只留导入/手动。
  */
+/**
+ * 添加方式的**部署级**前置条件（不是平台能力）。
+ *
+ * 目前只有一项：`local_scan`。`APP_ENV=prod` 时后端对
+ * `/api/accounts/scan-local`、`/api/accounts/import-local`、`/api/accounts/{id}/inject`
+ * 一律返回 404（admin/env_guard.py:PROD_BLOCKED_PREFIXES），而平台能力
+ * 声明里 `supports_local_scan` 仍然是 true —— 于是前端画出一个按钮，
+ * 点下去只得到「扫描本机失败：Not Found」，用户根本不知道是部署开关。
+ *
+ * 传 `undefined`（老后端没有 capabilities 字段）= 按可用处理，保持旧行为。
+ */
+export interface AddMethodContext {
+  localScanAllowed?: boolean
+  localScanReason?: string
+}
+
 export function addMethodsFor(
   spec: PlatformAddSpec | null | undefined,
   translate?: Translate,
+  context?: AddMethodContext,
 ): AddMethod[] {
   const tr = translate ?? defaultTranslate
   const methods: AddMethod[] = []
   const flow = flowOf(spec)
   const authMode = String(spec?.auth_mode || '').toLowerCase()
   const importOnly = authMode === 'import-only'
+  // 平台声明了 batch-register（能程序化注册，例如星驰公益站）时多给一个入口。
+  // 为什么不在页面上写 if (id === 'xingchi')：平台能力一律由后端 actions 声明。
+  const declaredActions: string[] = Array.isArray((spec as unknown as { actions?: string[] })?.actions)
+    ? ((spec as unknown as { actions: string[] }).actions)
+    : []
+  const batchRegister = declaredActions.includes('batch-register')
   if (flow?.kind === 'phone' && flow.send && flow.verify && !importOnly) {
     methods.push({ key: 'phone', label: tr('add.method.phone') })
   }
   if (flow?.kind === 'browser' && flow.begin && flow.poll && !importOnly) {
     methods.push({ key: 'authorize', label: tr('add.method.authorize') })
   }
-  methods.push({ key: 'manual', label: tr('add.method.manual') })
+  // 「手动添加」要求粘贴**平台凭证 JSON**，走后端通用校验（/api/accounts）。
+  // 声明了 batch-register 的平台凭证是 sk-key，手填 JSON 必然 400
+  // 「不支持的导入平台」—— 所以这类平台不给这个入口（星驰 2026-12-02 实测）。
+  // 其余 import-only 平台（trae 等）行为不变，仍有手动入口。
+  if (!batchRegister) methods.push({ key: 'manual', label: tr('add.method.manual') })
   methods.push({ key: 'import', label: tr('add.method.import') })
-  // 平台声明了 batch-register（能程序化注册，例如星驰公益站）时多给一个入口。
-  // 为什么不在页面上写 if (id === 'xingchi')：平台能力一律由后端 actions 声明。
-  const declaredActions: string[] = Array.isArray((spec as unknown as { actions?: string[] })?.actions)
-    ? ((spec as unknown as { actions: string[] }).actions)
-    : []
-  if (declaredActions.includes('batch-register') && !importOnly) {
+  // batch-register 与 auth_mode 无关：它是「本机浏览器注册」，不是授权流程。
+  // 星驰正是 import-only + batch-register 的组合（纯 key 导入 + 程序化注册）。
+  if (batchRegister) {
     methods.push({ key: 'batch-register', label: tr('add.method.batchRegister') })
   }
   if (spec?.supports_local_scan && !importOnly) {
-    methods.push({ key: 'scan', label: tr('add.method.scan') })
+    // 平台支持 + 部署允许才可用；部署不允许时**仍然显示**，只禁用并给出原因
+    // （页面约定：不让用户猜为什么少了一个入口）。
+    const blocked = context?.localScanAllowed === false
+    methods.push({
+      key: 'scan',
+      label: tr('add.method.scan'),
+      disabledReason: blocked ? context?.localScanReason || tr('add.method.scanBlocked') : undefined,
+    })
   }
   return methods
 }
 
-/** 该方式是否可用（页面用它决定禁用与提示，而不是静默隐藏）。 */
-export function methodEnabled(spec: PlatformAddSpec | null | undefined, key: AddMethodKey): boolean {
-  return addMethodsFor(spec).some((method) => method.key === key)
+/** 该方式对应的声明（没有这个方式时返回 null）。 */
+export function methodOf(
+  spec: PlatformAddSpec | null | undefined,
+  key: AddMethodKey,
+  context?: AddMethodContext,
+  translate?: Translate,
+): AddMethod | null {
+  return addMethodsFor(spec, translate, context).find((method) => method.key === key) || null
+}
+
+/** 该方式是否可用（存在且没有被部署条件禁用）。 */
+export function methodEnabled(
+  spec: PlatformAddSpec | null | undefined,
+  key: AddMethodKey,
+  context?: AddMethodContext,
+): boolean {
+  const method = methodOf(spec, key, context)
+  return Boolean(method) && !method?.disabledReason
 }
 
 /* ------------------------------------------------------------------ *
@@ -536,6 +636,25 @@ export function verifyPhoneCode(
   return http('POST', flow.verify.path, { body: flow.verify.body(form, session) })
 }
 
+/**
+ * 多账号时提交用户的选择。
+ *
+ * `index` 来自 verify 回执里的 `accounts[].index`（服务端不暴露 OneID 的
+ * account_id；下标只在本次会话内有效）。
+ */
+export function selectPhoneAccount(
+  spec: PlatformAddSpec | null | undefined,
+  form: PhoneForm,
+  session: Record<string, unknown>,
+  index: number,
+  translate?: Translate,
+): Promise<Record<string, unknown>> {
+  const tr = translate ?? defaultTranslate
+  const flow = flowOf(spec)
+  if (!flow?.select) return Promise.reject(new Error(tr('add.phone.noSms')))
+  return http('POST', flow.select.path, { body: flow.select.body(form, session, index) })
+}
+
 export function beginBrowserAuth(
   spec: PlatformAddSpec | null | undefined,
   translate?: Translate,
@@ -559,6 +678,24 @@ export function pollBrowserAuth(
   const flow = flowOf(spec)
   if (!flow?.poll) return Promise.reject(new Error(tr('add.phone.noBrowser')))
   return http('GET', flow.poll.path, { query: flow.poll.query ? flow.poll.query(session) : {} })
+}
+
+/**
+ * 取消当前授权会话（尽力而为）。
+ *
+ * 没声明 `cancel` 的平台直接返回 —— 那不叫失败，是它只靠服务端 TTL 回收。
+ * 调用方不要 await 它的失败：用户点取消时，网络抖一下不该弹错误。
+ */
+export function cancelBrowserAuth(
+  spec: PlatformAddSpec | null | undefined,
+  session: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const cancel = flowOf(spec)?.cancel
+  if (!cancel) return Promise.resolve({ ok: true, canceled: false })
+  return http('POST', cancel.path, {
+    query: cancel.query?.(session),
+    body: cancel.body ? cancel.body(session) : {},
+  })
 }
 
 export function submitAuthFallback(

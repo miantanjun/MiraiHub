@@ -84,6 +84,10 @@ export interface AccountItem {
   bound_key_name?: string
   balance_total: number
   balance_remain: number
+  /** 余额是否有读数（false = 从未读到过，页面显示「—」而不是 -1）。 */
+  balance_known?: boolean
+  /** true = 站点会话失效，这个数是上一次读到的缓存值。 */
+  balance_cached?: boolean
   last_sync_at: string | null
   last_used_at: string | null
   created_at: string | null
@@ -298,7 +302,9 @@ export function catTravelBatchAsync(): Promise<AccountJobSnapshot> {
 
 export interface ExportRequest {
   ids?: number[]
-  format?: 'raw' | 'client'
+  // 与后端 ExportAsyncIn.format 的 Literal 对齐：backup / client。
+  // 之前这里写的是 'raw'，发出去必然 422（导出失败的根因）。
+  format?: 'backup' | 'client'
   include_disabled?: boolean
   all_platforms?: boolean
   status?: 'active' | 'disabled'
@@ -558,6 +564,10 @@ export interface AccountRow extends Record<string, unknown> {
   balanceRemain: number
   balanceTotal: number
   balancePct: number
+  /** false = 余额未知（后端从未读到），表格显示「—」。 */
+  balanceKnown: boolean
+  /** true = 这是缓存值（站点会话失效，没能刷新）。 */
+  balanceCached: boolean
   balanceTone: AccountTone
   balanceTitle: string
   expireAt: number | null
@@ -596,7 +606,10 @@ export function toAccountRows(
   const tr = translate ?? defaultTranslate
   return (items || []).map((item) => {
     const status = accountStatusMeta(item, translate)
-    const remain = Number(item.balance_remain) || 0
+    // -1 是后端「未知」的哨兵，不能当余额显示（历史 bug：整列 -1 / -1）。
+    const rawRemain = Number(item.balance_remain)
+    const balanceKnown = item.balance_known !== false && Number.isFinite(rawRemain) && rawRemain >= 0
+    const remain = balanceKnown ? rawRemain : 0
     const total = Math.max(Number(item.balance_total) || 0, remain)
     const pct = total > 0 ? clampPct((remain / total) * 100) : 0
     const expireAt = item.credits_soonest_expire_at ?? null
@@ -625,10 +638,14 @@ export function toAccountRows(
       balanceRemain: remain,
       balanceTotal: total,
       balancePct: pct,
+      balanceKnown,
+      balanceCached: Boolean(item.balance_cached),
       // 只有「余额紧张」才着色；健康余额与已禁用账号都用中性灰（第 1 轮审查 P1-2：Meter 不用品牌色装饰）。
       balanceTone:
         status.key === 'disabled' ? 'neutral' : pct < 5 ? 'danger' : pct < 20 ? 'warn' : 'neutral',
-      balanceTitle: fmtInt(remain) + ' / ' + fmtInt(total),
+      balanceTitle:
+        (balanceKnown ? fmtInt(remain) + ' / ' + fmtInt(total) : tr('page.accounts.balanceUnknown')) +
+        (item.balance_cached ? tr('page.accounts.balanceCached') : ''),
       expireAt,
       expireText: expireAt ? fmtExpiry(expireAt) : '—',
       expireTone: expiryTone(expireAt),
@@ -838,6 +855,10 @@ const FEATURES_BY_STORAGE: Record<string, Partial<AccountFeatures>> = {
   /* QuWork：每日签到走账号体系（daily-reward +100 积分）；没绑账号令牌的号
    * 点下去会拿到「需要令牌」的明确提示，所以能力位照开。 */
   quwork: { checkin: true },
+  /* 星驰 XingChi：签到打的是**站点账号**（/api/v1/user/checkin），
+   * 纯 sk-key 导入的号没有站点会话，点下去会提示「没有站点账号」。
+   * 之前漏了这一条，账号页根本不渲染签到按钮，只能整池跑定时任务。 */
+  xingchi: { checkin: true },
 }
 
 /** 按落库平台给能力（唯一判断点，页面里不再散落 if(platform==)。 */

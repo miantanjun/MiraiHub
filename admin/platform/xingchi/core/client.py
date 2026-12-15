@@ -221,6 +221,11 @@ def _gateway_error(status: int, text: str, tag: str) -> UpstreamError:
                 message = err
             else:
                 message = str(payload.get("message") or "")
+            # 星驰站点自己的信封是顶层 `code`（如 `USER_INACTIVE` /
+            # `INSUFFICIENT_BALANCE`），不在 `error` 里；读出来让封号与
+            # 额度判定能拿到确切业务码，而不是只看 message 文本。
+            if not code:
+                code = str(payload.get("code") or "")
     except (ValueError, TypeError):
         pass
     kind = _classify(status, text)
@@ -242,8 +247,25 @@ def _gateway_error(status: int, text: str, tag: str) -> UpstreamError:
         # 门槛」把它暂停了。报成「Key 无效」会把人引去重登账号（2026-12-14）。
         shown = ("星驰暂停了该账号调度（缓存命中率低于上游门槛，窗口期后自动恢复；"
                  "HTTP %d）" % status)
+    elif code == "INSUFFICIENT_BALANCE" or _mentions_quota(low):
+        # ⛔ 必须排在 `kind == "auth"` 之前：上游把余额耗尽发成 403，
+        # 只按 kind 分流会把真实原因（没钱了）报成「Key 无效或已过期」。
+        shown = "星驰账号余额不足（HTTP %d）：%s" % (
+            status, _redact(message, 120) or "上游判定额度耗尽")
     elif kind == "auth":
-        shown = "星驰 API Key 无效或已过期（HTTP %d）" % status
+        if code == "USER_INACTIVE" or "user_inactive" in low or "not active" in low:
+            # 2026-12-14 22:57 现场：星驰故障期间 5 个号同时回
+            # `401 {"code":"USER_INACTIVE","message":"User account is not active"}`。
+            # 这**不是 Key 失效** —— 凭证本身是好的，是星驰把账号禁用了
+            # （站点侧标记）。按 auth 分支报「Key 无效或已过期」会让人去
+            # 重新登录/换 Key，方向完全错。
+            #
+            # 处置也不是换 Key：`services/site.py:diagnose_bans` 会打
+            # `/api/v1/auth/me` 复核，把确认被禁的号标成 `disabled`。
+            shown = ("星驰账号已被站点禁用（USER_INACTIVE，HTTP %d）；"
+                     "不是 Key 失效，请到控制台核对账号状态" % status)
+        else:
+            shown = "星驰 API Key 无效或已过期（HTTP %d）" % status
     elif kind == "quota" or _mentions_quota(low):
         shown = "星驰额度不足（HTTP %d）" % status
     elif kind == "rate":

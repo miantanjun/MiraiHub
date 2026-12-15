@@ -124,6 +124,8 @@ def _platform_import_module(storage: str):
         "minimax": "admin.platform.minimax.services.accounts",
         "wps-lingxi": "admin.platform.wps_lingxi.services.accounts",
         "wps_lingxi": "admin.platform.wps_lingxi.services.accounts",
+        # 星驰：纯 API Key 平台，text 里一行一个 sk- key 即可（import_batch 自带解析）
+        "xingchi": "admin.platform.xingchi.services.accounts",
     }
     modname = mapping.get((storage or "").lower())
     if not modname:
@@ -811,6 +813,13 @@ def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,
     if uid:
         acc.uid = uid
     eid = str(prof.get("enterpriseId") or meta.get("enterprise_id") or "")
+    # 个人版哨兵（"personal"）不能写进 enterprise_id：写进去等于把这个号
+    # 永久当企业号用（积分口径、归属头、健康检查都会跟着错）。
+    try:
+        from converter import normalize_enterprise_id as _norm_eid
+        eid = _norm_eid(eid)
+    except Exception:                       # 极端 standalone 场景下保持原值
+        pass
     if eid:
         acc.enterprise_id = eid
     if meta.get("domain"):
@@ -964,6 +973,46 @@ def _refresh_balance(acc: Account, with_expiry: bool = False, on_error=None,
         return False
 
 
+#: 会用「凭证里的 balance」兜底显示的平台。
+#:
+#: 星驰的余额只有站点会话查得到（`/api/v1/auth/me`），会话失效时它把上一次
+#: 读数留在 `auth_json.balance` 里，`services/accounts.py:public_view` 据此兜底。
+#: 其它平台的 `balance_remain = -1` 就是真的「不知道」，不做兜底，前端显示「—」。
+_BALANCE_CACHE_PLATFORMS = {"xingchi"}
+
+
+def _balance_fields(a: Account) -> dict:
+    """列表用的余额字段（含「用凭证缓存兜底」的规则）。
+
+    星驰的余额只有站点会话查得到（`/api/v1/auth/me`）。会话一失效（refresh_token
+    是一次性的），DB 里就只剩 -1；但凭证里还留着上一次读到的数字。这里和
+    `xingchi/services/accounts.py:public_view` 保持同一口径：有缓存就显示缓存并
+    标记 `balance_cached`，两边都没有才落到「未知」由前端画「—」。
+    """
+    remain = a.balance_remain
+    known = remain is not None and int(remain) >= 0
+    cached = False
+    if not known and str(a.platform or "").lower() in _BALANCE_CACHE_PLATFORMS:
+        try:
+            data = json.loads(a.auth_json or "{}")
+        except Exception:  # noqa: BLE001 - 坏凭证不能让列表 500
+            data = {}
+        raw = data.get("balance") if isinstance(data, dict) else None
+        try:
+            value = int(round(float(raw))) if raw not in (None, "") else -1
+        except (TypeError, ValueError, OverflowError):
+            value = -1
+        if value >= 0:
+            remain, known, cached = value, True, True
+    if remain is None:
+        remain = -1
+    total = a.balance_total
+    if total is None or int(total) < 0 or int(total) < int(remain):
+        total = remain
+    return {"balance_remain": remain, "balance_total": total,
+            "balance_known": known, "balance_cached": cached}
+
+
 def _credit_fields(a: Account) -> dict:
     """账号记录里的积分到期字段 → 前端可直接用的结构。
 
@@ -1100,8 +1149,9 @@ def list_accounts(request: Request = None,
             "max_in_flight": a.max_in_flight,
             "bound_key_id": owners[a.id].id if owners.get(a.id) else None,
             "bound_key_name": owners[a.id].name if owners.get(a.id) else "",
-            "balance_total": a.balance_total,
-            "balance_remain": a.balance_remain,
+            # 余额：balance_remain/total + balance_known/balance_cached。
+            # -1 是「未知」哨兵不是 0 元，前端据此画「—」而不是 `-1 / -1`。
+            **_balance_fields(a),
             "last_sync_at": a.last_sync_at.isoformat() if a.last_sync_at else None,
             "last_used_at": a.last_used_at.isoformat() if a.last_used_at else None,
             "created_at": a.created_at.isoformat() if a.created_at else None,

@@ -89,7 +89,13 @@ const kvItems = computed<KvItem[]>(() => {
     { label: t('page.accounts.kvPlatform'), value: row.platform || FMT_EMPTY },
     { label: t('page.accounts.kvDomain'), value: row.domain || FMT_EMPTY },
     { label: t('page.accounts.kvStatus'), value: [row.statusLabel, row.statusTitle].filter(Boolean).join(' · ') },
-    { label: t('page.accounts.kvBalance'), value: fmtInt(row.balanceRemain) + ' / ' + fmtInt(row.balanceTotal) },
+    {
+      label: t('page.accounts.kvBalance'),
+      value: row.balanceKnown
+        ? fmtInt(row.balanceRemain) + ' / ' + fmtInt(row.balanceTotal) +
+          (row.balanceCached ? t('page.accounts.balanceCached') : '')
+        : t('page.accounts.balanceUnknown'),
+    },
     { label: t('page.accounts.kvExpire'), value: row.expireText },
     {
       label: t('page.accounts.kvLastSync'),

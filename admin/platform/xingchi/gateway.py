@@ -156,6 +156,43 @@ def _degrade_effort(exc: client.UpstreamError, body: dict) -> dict | None:
     return out
 
 
+#: 上游「路由环回」错误的特征词。
+#: 2026-12-14 22:41 现场：
+#:   星驰上游拒绝请求（HTTP 400）：loop detected: request looped back
+#:   from upstream ext-channel#19(sub2.congmingai.com)
+#: `ext-channel#N(域名)` 是星驰自己的外接渠道编号，环回发生在它自己的
+#: 分销链路里 —— 请求从星驰发出，绕一圈又回到星驰自己，它检测到之后回 400。
+_LOOP_HINTS = ("loop detected", "looped back", "request_loop_detected")
+
+
+def _is_upstream_loop(exc: client.UpstreamError) -> bool:
+    """这条 400 是「上游路由环回」还是「请求本身有问题」？
+
+    ## 为什么必须区别对待（2026-12-14 用户反馈：一报错任务就停）
+
+    `_attempt` / `_stream_attempt` 对 400/422 的处理是**直接 break**，
+    理由是「4xx 是请求体有问题，换号解决不了」—— 这对绝大多数 400 成立。
+    但 `loop detected` 不成立：它跟请求内容无关，是星驰把请求路由到
+    `ext-channel#19` 之后绕回自己，下一次调度换个渠道就可能正常。
+
+    线上实测（22:41:29→22:42:24，36 秒内 6 次）：全是同一个 Codex 会话
+    在重发，中间**没有一次 200**，因为网关每次都直接 break 掉、没有换号
+    重试，Codex 只能自己硬撞。用户看到的就是「任务马上停下」。
+
+    判定看 `code` 或 detail/message 里的特征词。命中则走「换号重试」，
+    并且**不记失败**（`_note_failure` 的 kind=request 分支本来也不扣分，
+    但这里要的是「别 break」）。
+    """
+    if not exc:
+        return False
+    code = str(getattr(exc, "code", "") or "").lower()
+    text = ("%s %s" % (getattr(exc, "detail", "") or "",
+                       getattr(exc, "message", "") or "")).lower()
+    if "request_loop" in code:
+        return True
+    return any(hint in text for hint in _LOOP_HINTS)
+
+
 def _select_for_model(db, request, key, model: str, exclude: set[int],
                       sticky_key: str = ""):
     """按模型分组选号：把不支持该模型的 key 预先排除。
@@ -997,7 +1034,23 @@ def _note_failure(db, account, exc: client.UpstreamError, model: str) -> None:
 
     绝对不要在这里直接清零：2026-11-09 一次瞬时 402 清零，几十个号被永久
     摘出，用户看到「所有账号积分已用尽」。
+
+    真封号（USER_INACTIVE）即时停用：上游明确回 `USER_INACTIVE` /
+    `User account is not active` 时，这不是凭证失效也不是瞬时抖动 ——
+    是站点把这个号禁用了。只记一次失败冷却会让它过一会儿又回到候选池、
+    每次被选中都白撞 401 并拖慢整条请求。所以直接标成 disabled
+    （ban_kind/ban_at/ban_reason 留证），后续选号（status == active）立刻
+    排除它，不再重试。
     """
+    if xingchi_accounts.is_user_inactive_error(exc):
+        detail = " ".join(str(part) for part in (
+            exc.code, exc.message, exc.detail) if part)
+        xingchi_accounts.mark_site_banned(
+            db, account, detail=detail,
+            reason="USER_INACTIVE 星驰站点已禁用该账号")
+        logger.warning("XingChi 真封号（USER_INACTIVE）已即时停用 acc=%s",
+                       getattr(account, "id", "?"))
+        return
     code = str(getattr(exc, "code", "") or "")
     quota_hit = exc.kind == "quota" or code == "INSUFFICIENT_BALANCE"
     shared.note_failure(
@@ -1073,6 +1126,14 @@ def _attempt(db, request, key, body: dict, realm: str, sticky_key: str = ""):
                                exc.status)
                 last_error = exc
                 break
+            if _is_upstream_loop(exc):
+                # 上游路由环回：与请求内容/账号无关，换号（=换渠道）常能过。
+                # ⚠️ 必须在 `_note_failure` 之前 —— 否则先记账再换号，好号被误伤。
+                last_error = exc
+                exclude.add(account.id)
+                logger.warning("XingChi 上游路由环回，换号重试（已试 %s 个号）",
+                               len(exclude))
+                continue
             if client.is_generic_upstream(exc):
                 # 同 `_forward_stream`：泛化 400 是号的问题，解绑 + 换号。
                 _unbind_sticky(sticky_key)
@@ -1274,6 +1335,13 @@ async def _forward_stream(body: dict, request, *, chat_relay: bool,
                                exc.status)
                 last_error = exc
                 break
+            if _is_upstream_loop(exc):
+                # 同上：环回换号（渠道）能过，且**不记失败**。
+                last_error = exc
+                exclude.add(account.id)
+                logger.warning("XingChi 流式上游路由环回，换号重试（已试 %s 个号）",
+                               len(exclude))
+                continue
             if client.is_generic_upstream(exc):
                 # 「Upstream request failed」= 这个号在上游那边的会话坏了：
                 # 换号能过。先解绑会话（否则下一轮还粘回这个坏号）、留现场、

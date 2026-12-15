@@ -116,10 +116,15 @@ function renderStatus(row: TableRow): VNodeChild {
 
 function renderBalance(row: TableRow): VNodeChild {
   const item = row as AccountRow
+  // 未知余额显示「—」：后端用 -1 表示「从未读到」，直接 fmtInt 出来就是
+  // 一整列「-1 / -1」，看起来像额度耗尽。
+  const text = item.balanceKnown
+    ? [fmtInt(item.balanceRemain), ' / ' + fmtInt(item.balanceTotal)]
+    : [t('page.accounts.balanceUnknown')]
   return h(TitleTip, { content: String((item.balanceTitle) ?? '') }, { default: () => h('div', { class: 'acc-balance' }, [
     h('span', { class: 'acc-balance__text tnum' }, [
-      h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' }, fmtInt(item.balanceRemain)),
-      h('span', { class: 'acc-balance__total' }, ' / ' + fmtInt(item.balanceTotal)),
+      h('span', { class: item.statusKey === 'disabled' ? 'acc-muted-num' : 'acc-strong' }, text[0]),
+      text[1] ? h('span', { class: 'acc-balance__total' }, text[1]) : null,
     ]),
     h(Meter, {
       value: item.balancePct,

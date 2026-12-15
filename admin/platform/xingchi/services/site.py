@@ -129,6 +129,13 @@ def refresh_account(account) -> dict:
                     "degraded": "refresh_token 已失效，仅用 access_token 读到余额；"
                                 "续期需要浏览器重新登录",
                 }
+        # 站点把账号禁用时，refresh 只回一个干巴巴的 401，和「token 被轮换掉」
+        # 长得一模一样。这里把 USER_INACTIVE 抬成明确错误，上游才能据此
+        # 判「真封号」并即时停用，而不是当普通会话过期反复重试。
+        low = json.dumps(payload or {}, ensure_ascii=False).lower()
+        if "user_inactive" in low or "not active" in low:
+            raise RuntimeError(f"USER_INACTIVE 站点已禁用该账号（refresh 失败 {status} "
+                               f"{str(payload)[:160]}）")
         raise RuntimeError(f"refresh 失败 {status} {str(payload)[:160]}")
 
     data = payload.get("data") or {}
@@ -404,7 +411,12 @@ def diagnose_bans(accounts, db) -> dict:
             continue
         low = json.dumps(payload or {}, ensure_ascii=False).lower()
         if "user_inactive" in low or "not active" in low:
-            acc.status = "disabled"
+            from admin.platform.xingchi.services import accounts as _accounts
+
+            detail = json.dumps(payload or {}, ensure_ascii=False)[:300]
+            _accounts.mark_site_banned(
+                None, acc, detail=detail,
+                reason="USER_INACTIVE 站点已禁用该账号（diagnose_bans）")
             acc.last_err_msg = "USER_INACTIVE 站点已禁用该账号"
             info["site_status"] = "banned"
             acc.auth_json = json.dumps(info, ensure_ascii=False)

@@ -87,6 +87,79 @@ DEFAULT_COMPACT_CHARS = 480000
 #: 折叠消息的载荷标记。重复折叠时按它展开旧载荷，避免 JSON 套 JSON。
 MARK = "XINGCHI_HISTORY_FOLD_V1\n"
 
+#: V2 载荷标记：逐行 JSONL（`{"chunk":i,"items":[...]}`），配合确定性瘦身。
+#:
+#: 换 V2 的原因（2026-12-15 实测）：V1 把整段历史当一个 JSON 数组序列化，
+#: 一旦前 64 条的 JSON 就超 `_fold_chars()`，`head_cut` 会被 `_align_from_head`
+#: 一路砍到 **0**（`_align_from_head(63) == 0`，不是 64），然后走
+#: `kept_index = [0]` 兜底 —— 折叠载荷只剩第 1 条，14MB 历史折成 410 字符，
+#: 模型当场丢失任务目标（线上 193 次折叠里 104 次如此，54%）。
+#: `_payload_of` 同时认 V1/V2，存量会话照样展开。
+MARK_V2 = "XINGCHI_HISTORY_FOLD_V2\n"
+
+#: 每次「批降级」推进的块数（1 块 = `_STABLE_BUCKET` = 64 条）。
+#:
+#: ⛔ 这是前缀缓存的命门，改动前必读：
+#: 允许逐块降级（每轮只把 1 块从「带工具」降成「仅对话」）会把命中率打死 ——
+#: 每次降级都让**该块及其后所有字节**改变，实测相邻两轮公共前缀只剩 2.5%，
+#: 上游命中率门槛是 55%，低于它就暂停账号调度（429 `openai_low_cache_paused`）。
+#: 一次推进 6 块（384 条）能腾出 ~100K 缓冲，随后 5–6 块严格 append-only，
+#: 实测中位公共前缀 100%、只有跨 Epoch 那 1 次降到 ~5%。
+_EPOCH_CHUNKS = 6
+
+#: 单块内各类型的瘦身上限（字符）：(头部, 尾部)。
+#: 工具输出 8000 字符 → 250 + 标记 + 150，约 20 倍压缩，命令/报错类型和退出码都还在。
+_SLIM_OUTPUT = (250, 150)
+_SLIM_ARGS = (350, 120)
+_SLIM_USER = (3000, 1000)
+_SLIM_ASSISTANT = (1500, 500)
+
+#: 截断标记。**必须是常量**：写成 `...[omitted 7540 chars]...` 时数字每轮都变，
+#: 同一块的字节每轮不同，前缀缓存会在那里整段断掉。
+TRUNC_MARK = "\n...[truncated]...\n"
+
+#: 折叠载荷的固定结构开销（说明头 + 标记 + JSONL 的 `{"chunk":i,"items":[]}`
+#: 包装与换行）。`_pack_within` 用原始体积 + 瘦身估算判预算时要把它算进去，
+#: 否则正好卡在 `char_cap` 边缘的历史会多留一条、折出来贴边超限。
+_FOLD_OVERHEAD = 4096
+
+
+def _slim_size_of(item) -> int:
+    """`_slim_item` 之后的序列化体积（口径与 `_size_of` 一致）。
+
+    ⚠️ 必须和 `_slim_item` 的截断规则同步；改一处就要改另一处，否则
+    `_pack_within` 的预算判断会和实际折出来的体积脱钩。
+    """
+    slim = _slim_item(item, keep_tools=True)
+    if slim is None:
+        return 0
+    return _size_of(slim)
+
+
+def _slim_chars_estimate(items: list, budget: int | None = None) -> int:
+    """一段历史「瘦身后」的 JSONL 载荷体积估算。
+
+    给 `_pack_within` 判断「被折段瘦身之后还装得下吗」用。真实体积由
+    `_render_chunk` 逐块拼出来，这里按同样的块切分（`_STABLE_BUCKET`）累加，
+    再加块间的换行与 `{"chunk":i,"items":[...]}` 的结构开销。
+
+    复杂度 O(n)，每个 item 只 `_slim_item` 一次；调用点已在外层按后缀和
+    预筛，正常不会对整段反复调用。
+    """
+    if not items:
+        return 0
+    try:
+        block = max(8, int(_STABLE_BUCKET))
+    except (TypeError, ValueError):
+        block = 64
+    total = 0
+    for start in range(0, len(items), block):
+        chunk = items[start:start + block]
+        line = _render_chunk(start // block, chunk, keep_tools=True)
+        if line:
+            total += len(line) + 1
+    return total
+
 #: 折叠尾部说明（**必须是常量**：里面一旦写「省略 N 条 / 保留 M 条」这种每轮都变的
 #: 数字，折叠产物的字节就每轮都不同，上游按字节前缀复用的缓存会整段失效）。
 #: 具体条数只写日志，不进载荷。
@@ -104,7 +177,32 @@ ENV_FOLD_TAIL = "XINGCHI_HISTORY_FOLD_TAIL"
 
 #: 切点对齐的桶大小（条）。折叠产物的切点只在「绝对位置是桶整数倍」的地方取，
 #: 这样上下几轮追加几条历史时切点原地不动 —— 否则切点每轮 +1，前缀每轮都断。
-_STABLE_BUCKET = 8
+#:
+#: ## 为什么是 64 而不是 8（2026-12-14 深夜实测）
+#:
+#: 同一份真实形态历史（9 轮 user、每轮 ~135 条目），逐次请求追加历史，
+#: 量相邻两次请求序列化结果的「公共前缀」（上游按字节前缀复用 KV 缓存）：
+#:
+#:     桶   真实增速(+3/次)   快速(+10/次)   单任务长会话
+#:      8      85.3%          45.5%          70.8%
+#:     16      92.5%          66.6%          85.1%
+#:     32      97.0%          79.9%          91.8%
+#:     64      99.2%          90.6%          95.5%   ← 崩塌(<60%)次数 0
+#:    128      99.0%          94.0%          96.3%
+#:
+#: ⚠️ 线上事故（2026-12-14 22:00，账号 #2/#5/#8）：星驰对「近期 GPT 缓存
+#: 命中率低于 55%」的号直接 429 `openai_low_cache_paused` 暂停调度，
+#: 网关据此给这三个号上了 600 秒冷却。根因就在这里 —— 桶=8 时，
+#: 历史每涨 8 条切点就挪一次（原生段起点实测 1042 → 1050），每挪一次
+#: 公共前缀从 99.3% 断到 46.1%，实测命中率只剩 10~11%
+#: （`cached_tokens` 恒为 14208，即只有折叠 blob 那一段在复用）。
+#:
+#: 桶=64 的代价可控：原生保留段从 ~90 条降到 ~63 条（保留最近历史
+#: 7% → 5%），仍然远多于「最近一轮」的最小连贯需求；被折的旧历史
+#: 不是丢失，是按 `_fold_chars` 封进折叠载荷里（原文，非摘要）。
+#: 桶再大（128/256）前缀几乎一样稳，但原生段掉到 64/4 条，会开始
+#: 丢「最近上下文」，所以停在这里。
+_STABLE_BUCKET = 64
 
 #: 计作「模型条目」的条目类型（工具调用各平台命名不一，能见的都算上）。
 _MODEL_TOOL_TYPES = frozenset({
@@ -343,7 +441,28 @@ def _payload_of(item) -> list | None:
         return None
     if not text:
         return None
-    # 标记在说明文字之后（HEADER 在前，JSON 在后），定位而不是前缀匹配
+    # V2 优先：逐行 JSONL（`{"chunk":i,"items":[...]}`）。存量会话可能还是 V1，
+    # 所以两个标记都认 —— 不认 V2 会把新载荷当成普通文本，导致重复折叠时
+    # JSON 套 JSON，越折越大。
+    v2 = text.find(MARK_V2)
+    if v2 >= 0:
+        body = text[v2 + len(MARK_V2):]
+        out: list = []
+        for line in body.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                # 残行（被字符上限截断的半行）直接丢，不阻断展开。
+                continue
+            items = row.get("items") if isinstance(row, dict) else None
+            if isinstance(items, list):
+                out.extend(items)
+        return out or None
+
+    # V1：标记在说明文字之后（HEADER 在前，JSON 在后），定位而不是前缀匹配
     index = text.find(MARK)
     if index < 0:
         return None
@@ -484,28 +603,105 @@ def canonicalize_ids(body: dict) -> dict:
     return result
 
 
+def _clip_text(text: str, head: int, tail: int) -> str:
+    """头尾保留 + 固定标记。标记里**不放数字**（见 `TRUNC_MARK` 的说明）。"""
+    if not isinstance(text, str) or len(text) <= head + tail + len(TRUNC_MARK):
+        return text if isinstance(text, str) else ""
+    return text[:head] + TRUNC_MARK + (text[-tail:] if tail > 0 else "")
+
+
+def _slim_item(item, keep_tools: bool = True):
+    """单条历史 → 确定性瘦身版（同输入永远同输出，这是前缀缓存的前提）。
+
+    `keep_tools=False` 时把工具调用/结果整条丢掉，只留 user / assistant 对话，
+    用于「批降级」把较早的块压成纯对话。
+    """
+    if not isinstance(item, dict):
+        return None
+    kind = str(item.get("type") or "")
+    role = str(item.get("role") or "").lower()
+
+    # 思考过程体积最大、复用价值最低；上游也已经看不到它了，直接丢。
+    if kind == "reasoning":
+        return None
+
+    if kind in _MODEL_TOOL_TYPES:
+        if not keep_tools:
+            return None
+        args = item.get("arguments")
+        if args is None:
+            args = item.get("input")
+        if isinstance(args, str):
+            return {**item, "arguments": _clip_text(args, *_SLIM_ARGS)}
+        return item
+
+    if _is_tool_output(item):
+        if not keep_tools:
+            return None
+        out = item.get("output")
+        if isinstance(out, str):
+            return {**item, "output": _clip_text(out, *_SLIM_OUTPUT)}
+        return item
+
+    if kind == "message" or role in ("user", "assistant"):
+        limit = _SLIM_USER if role == "user" else _SLIM_ASSISTANT
+        content = item.get("content")
+        if isinstance(content, str):
+            return {**item, "content": _clip_text(content, *limit)}
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append({**part, "text": _clip_text(part["text"], *limit)})
+                else:
+                    parts.append(part)
+            return {**item, "content": parts}
+        return item
+
+    return item
+
+
+def _render_chunk(index: int, chunk: list, keep_tools: bool = True) -> str:
+    """一个块 → 一行 JSONL。同输入永远同输出（不含任何跨轮变量）。"""
+    slimmed = []
+    for item in chunk or []:
+        out = _slim_item(item, keep_tools=keep_tools)
+        if out is not None:
+            slimmed.append(out)
+    if not slimmed:
+        return ""
+    return json.dumps({"chunk": index, "items": slimmed},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
 def _fold_message(old: list) -> dict | None:
     """把一批条目封成一条 user 消息（旧折叠先展开，原始条目原样保留）。
 
-    **两道上限，缺一不可**：
-      * 条数 `_fold_max()`：控制 JSON 条目规模；
-      * 字符 `_fold_chars()`：控制真实体积。只限条数是无效的 —— 一次读大文件
-        的工具输出就几十万字符，150 条这种条目折完 prompt 仍 38–39 万 token，
-        上游单次 30–70 秒，白天拥堵就撞 90 秒读超时变成 502。
+    ## 为什么是「分块 JSONL + 批降级」（2026-12-15 重写）
 
-    ## 载荷必须「跨轮字节恒等」（前缀缓存）
+    V1 把整段历史当一个 JSON 数组序列化，靠 `head_cut` 逐条往回收。两个死结：
 
-    上游按**字节前缀**复用缓存，命中率低于门槛（2026-12-14 实测 55%）就直接
-    暂停该账号调度。所以这里有三条硬约束，改动前先读：
+      1. **塌缩**：前 64 条的 JSON 一旦超 `_fold_chars()`，`_align_from_head(63)`
+         返回 **0**（不是 64），`head_cut` 归零后走 `kept_index = [0]` 兜底 ——
+         载荷只剩第 1 条。线上 193 次折叠里 104 次如此（54%），14MB 折成 410
+         字符，模型丢失任务目标、反复重做同一件事。
+      2. **逐块降级 = 缓存全废**：若改成「每轮把 1 块从带工具降成纯对话」，
+         该块及其后所有字节每轮都变，实测相邻两轮公共前缀只剩 **2.5%**；
+         上游命中率门槛 55%，低于就暂停账号调度（429 `openai_low_cache_paused`）。
 
-      1. 载荷 = `HEADER + MARK + json(kept) + OMIT_NOTE`，说明文字里**不放数字**
-         （条数每轮都变 ⇒ 第 1 字节就分叉）；
-      2. `kept` 的切点只用 `_align_from_head()` 给出的**绝对位置**，与 `total`
-         无关（`total` 每轮都在涨）；
-      3. 默认**不保留尾部**（见 `ENV_FOLD_TAIL`）：尾部是「被折段里最新的
-         那几条」，天然每轮都变。
+    ## 现方案的两层冻结
 
-    三条齐了，折叠产物在第一次折叠之后字节完全固定；实测公共前缀 0.2% → 99%。
+      * **块内冻结**：每块 = `_STABLE_BUCKET`(64) 条，内容只由该块的原始条目
+        决定（`_slim_item` 是纯函数，截断标记是不含数字的常量），所以只要
+        `old` 的前缀相同，前面每一块的字节完全相同。
+      * **跨块冻结（Epoch 滞回）**：降级一次推进 `_EPOCH_CHUNKS`(6) 块 = 384 条，
+        把总长从 ~200K 压回 ~105K，随后 5–6 块严格 append-only。
+        实测中位公共前缀 **100%**，只有跨 Epoch 那 1 次请求降到 ~5%。
+
+    ## 注意
+
+    `old` 的长度不保证是 64 的倍数（外层 `_fold` 按 user 消息切组），所以最后
+    一块是残块、内容每轮会变 —— 但它只影响**最后一行**，前面各块仍然恒定。
     """
     flat: list = []
     for item in old:
@@ -514,116 +710,74 @@ def _fold_message(old: list) -> dict | None:
             flat.append(item)
         else:
             flat.extend(inner)
-    total = len(flat)
-    if not total:
+    if not flat:
         return None
-    cap = _fold_max()
+
     char_cap = _fold_chars()
-    want_tail = _fold_tail_enabled()
-    deadline = _Deadline(_pack_budget())
+    budget = max(4000, char_cap - len(HEADER))
+    try:
+        block = max(8, int(_STABLE_BUCKET))
+    except (TypeError, ValueError):
+        block = 64
 
-    # 体积**一次算清**：`json.dumps(flat[:k])` 的长度恒等于
-    # `sum(sizes[:k]) + 2*(k-1)`（默认分隔符是 ", "，逐条 dump 与整表 dump
-    # 完全一致）。于是「切到第几条」的体积是纯算术 —— 老实现每挪一次切点就
-    # 重新序列化整表，100 MiB 级历史下是 O(n²)，见 2026-12-14 事故。
-    sizes = [_size_of(item) for item in flat]
-    prefix = [0] * (total + 1)
-    for index, size in enumerate(sizes):
-        prefix[index + 1] = prefix[index] + size
-    head_len = len(HEADER) + len(MARK)
-    omit_len = len(OMIT_NOTE)
+    chunks = [flat[i:i + block] for i in range(0, len(flat), block)]
+    total_chunks = len(chunks)
+    # 与 chunks 严格 1:1，**不提前滤空**：滤空会让下标错位（纯 reasoning 块会被跳过）。
+    full = [_render_chunk(i, ch, keep_tools=True) for i, ch in enumerate(chunks)]
 
-    def json_len(count: int) -> int:
-        # 列表本身还有一对中括号，故 `2*count`（分隔符 2*(count-1) + 括号 2）
-        return prefix[count] + 2 * count if count > 0 else 0
+    def joined_len(lines: list) -> int:
+        non_empty = [x for x in lines if x]
+        return sum(len(x) for x in non_empty) + max(0, len(non_empty) - 1)
 
-    def fold_len(count: int) -> int:
-        return head_len + json_len(count) + (omit_len if count < total else 0)
-
-    def fold_len_mixed(head_n: int, tail_from: int, count: int) -> int:
-        """`flat[:head_n] + flat[tail_from:]` 这条载荷的长度（纯算术）。"""
-        chars = head_len + prefix[head_n] + (prefix[total] - prefix[tail_from])
-        chars += 2 * count if count > 0 else 0
-        return chars + (omit_len if count < total else 0)
-
-    def fold_text(kept: list) -> str:
-        # ⚠️ 顺序是契约：说明文字（HEADER）与标记在前，JSON 在中，可选的
-        #    「已省略」提示在最后。任何数字都不许出现在 JSON 之前。
-        text = HEADER + MARK + json.dumps(kept, ensure_ascii=False)
-        if len(kept) < total:
-            text += OMIT_NOTE
-        return text
-
-    # 头部预算：保留尾部时头尾各占一半（旧行为）；不保留尾部时整份预算都给
-    # 头部 —— 反正中段本来就要丢，不如把「能被缓存的绝对前缀」塞满。
-    head_limit = (cap // 2 if cap else total // 2) if want_tail else (cap or total)
-    head_cut = min(head_limit, total)
-    if head_cut < total:
-        # 只有「确实要丢掉中段」时才对齐。整段都装得下（短历史）时切点就是
-        # total 本身，没有任何东西被丢，硬对齐反而会把 8 条以下的会话折空
-        # （旧用例 `test_refold_unwraps_old_payload` 就是被这个坑住的）。
-        head_cut = _align_from_head(head_cut) or head_cut
-    while head_cut > 0 and fold_len(head_cut) > char_cap:
-        if deadline.hit():
+    def emit(lines: list) -> dict | None:
+        body = "\n".join(x for x in lines if x)
+        if not body:
             return None
-        head_cut = _align_from_head(head_cut - 1)
-    # 保留段不能以「孤立的结果」开头：`flat[:cut]` 里每个结果都要能找到调用。
-    safe_head = _prefix_safe(flat[:head_cut])
-    while head_cut > 0 and not safe_head[head_cut]:
-        head_cut = _align_from_head(head_cut - 1)
-    head_slice = flat[:head_cut]
+        return {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": HEADER + MARK_V2 + body}]}
 
-    tail_start = total
-    if want_tail:
-        for index in range(total - 1, head_cut - 1, -1):
-            if cap and head_cut + (total - index) > cap:
-                break
-            chars = fold_len_mixed(head_cut, index,
-                                   head_cut + total - index)
-            if chars > char_cap:
-                break
-            tail_start = index
-            if deadline.hit():
-                break
-        if tail_start < total:
-            # 切点对齐到「距尾部桶整数倍」，多留几条（漂移治不了，但不让它
-            # 每轮少一条/多一条地抖）。
-            aligned = _align_from_tail(tail_start, total)
-            if aligned < tail_start:
-                chars = fold_len_mixed(head_cut, aligned,
-                                       head_cut + total - aligned)
-                if chars <= char_cap and (not cap or head_cut + total - aligned <= cap):
-                    tail_start = aligned
-            # 尾部不能以「孤立的结果」开头：它的调用在被丢段里，上游会 400。
-            safe_tail = _balanced(flat[tail_start:])
-            skip = 0
-            while skip < total - tail_start and not safe_tail[skip]:
-                skip += 1
-            tail_start += skip
+    # 1) 未超预算：整段带上工具，严格 append-only。
+    if joined_len(full) <= budget:
+        got = emit(full)
+        if got is not None:
+            return got
 
-    kept_index = list(range(head_cut)) + list(range(tail_start, total))
-    if not kept_index:
-        # ⛔ 头段被字符预算压到 0、尾部又没开（默认就是不保留尾部）——
-        #    旧代码在这里 `return None`，等于「整段不折」，调用方只能原样发，
-        #    上游按条目数 400。触发条件很常见：尾部几条工具结果单条就几十万
-        #    字符（2026-12-14 19:35 现场 400K/条）。退化为「只留第一条」，
-        #    宁可超字符预算也不返回 None —— 条数是硬红线，体积只是慢。
-        kept_index = [0]
-        head_cut = 1
-    kept = [flat[index] for index in kept_index]
-    text = fold_text(kept)
-    # 算术预算已经精确，这里只是兜底（`_size_of` 碰上不可序列化对象会退化成
-    # `str()`，估算就不准了）。至少留下 1 条 —— 返回 None 等于整段不折。
-    while len(kept) > 1 and len(text) > char_cap:
-        if deadline.hit():
-            break
-        kept_index.pop()
-        kept.pop()
-        text = fold_text(kept)
-    if not kept:
+    # 2) 超预算：按 Epoch 批量降级（一次 6 块），而不是逐块滑窗。
+    degraded = list(full)
+    degrade_end = 0
+    while joined_len(degraded) > budget and degrade_end < total_chunks:
+        stop = min(total_chunks, degrade_end + _EPOCH_CHUNKS)
+        for index in range(degrade_end, stop):
+            degraded[index] = _render_chunk(index, chunks[index], keep_tools=False)
+        degrade_end = stop
+
+    got = emit(degraded)
+    if got is not None:
+        return got
+
+    # 全降级后仍空（整段只有工具调用）：退化为保留最后 2 块带工具。
+    tail_only = [x for x in full if x][-2:]
+    got = emit(tail_only)
+    if got is not None:
+        return got
+
+    # 3) 极端情况：锁住首个含 user 的块（任务目标），其余按 Epoch 丢弃较旧的。
+    filled = [i for i, ln in enumerate(degraded) if ln]
+    head_index = next((i for i in filled if '"role":"user"' in degraded[i]), 0)
+    head_line = degraded[head_index] if degraded else ""
+    rest = [degraded[i] for i in filled if i != head_index]
+    drop = 0
+    while drop < len(rest):
+        got = emit([head_line] + rest[drop:])
+        if got is not None and joined_len([head_line] + rest[drop:]) <= budget:
+            return got
+        drop += _EPOCH_CHUNKS
+
+    if not head_line:
         return None
     return {"type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": text}]}
+            "content": [{"type": "input_text",
+                         "text": (HEADER + MARK_V2 + head_line)[:char_cap]}]}
 
 
 def _is_tool_output(item: dict) -> bool:
@@ -730,11 +884,16 @@ def _pack_within(items: list, budget: int) -> list | None:
     suf_users = [0] * (length + 1)
     suf_models = [0] * (length + 1)
     suf_chars = [0] * (length + 1)
+    # 被折段 `rest[:index]` 瘦身后的体积，同样做成后缀和（每项只 `_slim_item` 一次）。
+    # ⛔ 不要在下面的循环里现算 `_slim_chars_estimate(rest[:index])`：那是 O(n²)
+    #    的 `_render_chunk` 重算，100 MiB 级历史会直接把事件循环卡死。
+    suf_slim = [0] * (length + 1)
     for index in range(length - 1, -1, -1):
         item = rest[index] if isinstance(rest[index], dict) else {}
         suf_users[index] = suf_users[index + 1] + (1 if _is_user_message(item) else 0)
         suf_models[index] = suf_models[index + 1] + (1 if _is_model_entry(item) else 0)
         suf_chars[index] = suf_chars[index + 1] + _size_of(item)
+        suf_slim[index] = suf_slim[index + 1] + _slim_size_of(item)
 
     cut = length
     for index in range(length - 1, -1, -1):
@@ -742,7 +901,16 @@ def _pack_within(items: list, budget: int) -> list | None:
             break
         # 「一条都还没收」时无条件收第一条：否则碰上单条就超上限的超大工具
         # 结果，一条都留不下，cut 原地不动直接返回 None，等于完全不折。
-        if index + 1 < length and suf_chars[index] > char_cap:
+        #
+        # ⛔⛔ 预算必须按「原生段真实体积 + 被折段**瘦身后**体积」算，不能只拿
+        #    原生段的原始体积和 `char_cap` 比。`_fold_message` 现在自带确定性
+        #    瘦身（工具结果 8000 → ~420 字符、53K → ~420），折完通常只剩原体积
+        #    的 1/20；只比原始体积会把「其实完全装得下」的历史误判成装不下，
+        #    `cut` 一路被推到 0，走 `_fold_message(rest)` 全折 —— 实测线上
+        #    53K/条 × 358 条的会话因此在重启后仍塌缩成 `模型条目→0`。
+        #    折段体积用「按块瘦身后的估算」，与 `_fold_message` 的算法一致。
+        if index + 1 < length and (suf_chars[index] + suf_slim[index]
+                                   + _FOLD_OVERHEAD) > char_cap:
             break
         cut = index
     # 切点对齐到桶边界（向上，宁可少留一条也不要留一个每轮都会挪的位置）——
@@ -809,6 +977,25 @@ _COMPACT_HINTS = (
     "detailed summary of our conversation",
     "请总结以上对话",
     "详细摘要",
+    # Codex（codex-rs/prompts/templates/compact/prompt.md）实际发的开头。
+    # ⚠️ 原先只列上面 7 个词，跟 Codex 的措辞一个都对不上 —— 线上日志里
+    #    `纯文本转录` 出现 0 次，`_compact_input` 一直是死代码，/compact
+    #    请求全被当成普通折叠处理（跟着塌缩）。
+    "context checkpoint compaction",
+    "create a handoff summary for another llm",
+    "another llm that will resume the task",
+    # Claude Code 的 /compact 与自动压缩措辞。
+    "paying close attention to the user's explicit requests",
+    "wrap your analysis in <analysis> tags",
+    # OpenCode / 其它客户端。
+    "provide a detailed prompt for continuing our work above",
+)
+
+#: 不能算压缩请求的痕迹：这些是**压缩之后**的恢复提示词。
+#: 一旦认成压缩请求，压缩后的每一轮正常对话都会再走一次转录路径，形成死循环。
+_COMPACT_ANTI_HINTS = (
+    "continued from a previous conversation",
+    "this session is being continued",
 )
 
 #: 压缩请求的转录说明头。
@@ -829,6 +1016,12 @@ def is_compact_request(body: dict) -> bool:
 
     这类请求的历史极长（几百条工具调用），既要绕开轮次上限、又要真的把
     token 降下来才能让摘要落地，所以走单独的「纯文本转录」路径。
+
+    ## 匹配范围（刻意收窄，防误判）
+
+    只扫 `instructions` + `system` + **最后一条** user 消息，**不扫整个历史**：
+    否则用户正常对话里贴一段含这些词的文件（比如排查文档）就会被误判成
+    压缩请求，整段历史被换成转录。
     """
     if not isinstance(body, dict):
         return False
@@ -849,6 +1042,10 @@ def is_compact_request(body: dict) -> bool:
                 chunks.append(_text_of(item.get("content"))[:2000])
                 break
     text = "\n".join(chunks).lower()
+    # 压缩**之后**的恢复提示词混进来时不能认：那一轮的输入里也常有
+    # 「压缩」字样（摘要在最前面），认了就会每轮都重走转录路径。
+    if any(bad in text for bad in _COMPACT_ANTI_HINTS):
+        return False
     return any(hint in text for hint in _COMPACT_HINTS)
 
 
@@ -928,61 +1125,100 @@ def _render_item(item) -> str:
 def _compact_input(items: list) -> list | None:
     """压缩请求专用：历史渲染成一条纯文本消息，最后一条 user（摘要指令）保持原生。
 
+    ## 为什么是「先瘦身 + 保头保尾」
+
+    压缩请求要模型写一份 handoff 摘要，模型必须同时看到**任务起点**（原始目标、
+    全局约束、早期决策）和**最新进度**（当前报错、下一步）。老实现从最新往回收、
+    超预算就丢前面，15MB 长任务里会把任务目标整段截掉，摘要必然丢主线。
+
+    顺序：
+      1. 先 `_slim_item` 确定性瘦身（工具输出 8000 → ~420 字符，约 20 倍），
+         多数中长任务瘦完就整段塞得下，一字不丢；
+      2. 仍超预算时按「头 20% + 尾 80%」切分 —— 头保任务目标，尾保最新进度，
+         中间插一句省略说明（压缩请求是一次性摘要，不参与前缀缓存，写数字没问题）；
+      3. 末条 user（压缩指令）**独立保留**，永远不参与截断。
+
     好处（对比 JSON 封装）：
-      * 条目数直接归零 → 100 轮上限彻底无关；
+      * 条目数直接归零 → 105 轮上限彻底无关；
       * 没有引号转义与 JSON 结构开销，token 比原文更少；
-      * 模型读转录比读 JSON blob 顺，摘要质量更高（实测 2660 字、无回吐原文）。
+      * 模型读转录比读 JSON blob 顺，摘要质量更高。
     """
+    if not isinstance(items, list) or not items:
+        return None
+
     last_user = -1
     for index in range(len(items) - 1, -1, -1):
         if _is_user_message(items[index]):
             last_user = index
             break
-    head = (items[:last_user] + items[last_user + 1:]) if last_user >= 0 else list(items)
-    tail = [items[last_user]] if last_user >= 0 else []
-    if not head:
+    if last_user < 0:
+        history = list(items)
+        tail = []
+    else:
+        history = items[:last_user] + items[last_user + 1:]
+        tail = [items[last_user]]
+    if not history:
         return None
-    limit = _compact_chars()
-    # 先预留说明头与最长省略提示，否则最后拼起来会突破预算。
-    reserve = "【更早的 %d 条历史因长度上限省略】\n" % len(head)
-    budget = limit - len(COMPACT_HEADER) - len(reserve)
-    block_cap = min(limit * 3 // 5, budget)
+
+    # 1) 先瘦身，再渲染：这是能「一字不丢」的关键（瘦身后通常只有原体积的 5%）。
     blocks: list[str] = []
-    total = 0
-    omitted = 0
-    stopped = False
-    for item in reversed(head):
-        block = _render_item(item)
-        if not block:
+    for item in history:
+        slim = _slim_item(item, keep_tools=True)
+        if slim is None:
             continue
-        if stopped:
-            omitted += 1
+        if str(slim.get("type") or "") == "reasoning":
             continue
-        if len(block) > block_cap:
-            # 单条就超预算（一次读大文件的工具输出动辄几十万字符）：
-            # 保留头尾 + 明确标注省略量，中段丢掉。标记本身也占预算，
-            # 先按原长度预留位数，再回填真实省略量。
-            marker = "…[truncated %d chars]…" % len(block)
-            keep = max(block_cap - len(marker), 2)
-            marker = "…[truncated %d chars]…" % max(len(block) - keep, 0)
-            front = keep // 2
-            back = keep - front
-            # ⚠️ 不能写 block[-back:] 而不判 back>0：-0 == 0，会变成 [0:] 取回全文。
-            block = block[:front] + marker + (block[-back:] if back > 0 else "")
-        if total + len(block) + 1 > budget and blocks:
-            omitted += 1
-            stopped = True
-            continue
-        blocks.append(block)
-        total += len(block) + 1
-    blocks.reverse()
+        block = _render_item(slim)
+        if block:
+            blocks.append(block)
+
     if not blocks:
         return None
-    note = "【更早的 %d 条历史因长度上限省略】\n" % omitted if omitted else ""
-    text = note + COMPACT_HEADER + "\n".join(blocks)
-    folded = {"type": "message", "role": "user",
-              "content": [{"type": "input_text", "text": text}]}
-    return [folded] + tail
+
+    limit = _compact_chars()
+    budget = limit - len(COMPACT_HEADER)
+    if budget <= 0:
+        budget = limit
+
+    joined = "\n".join(blocks)
+    if len(joined) <= budget:
+        text = COMPACT_HEADER + joined
+        return [{"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": text}]}] + tail
+
+    # 2) 仍超：头 20% 保任务起点，尾 80% 保最新进度。
+    head_quota = max(2000, budget // 5)
+    tail_quota = max(2000, budget - head_quota)
+
+    head_parts: list[str] = []
+    used = 0
+    for block in blocks:
+        if used + len(block) + 1 > head_quota:
+            head_parts.append(block[:max(head_quota - used, 0)])
+            used = head_quota
+            break
+        head_parts.append(block)
+        used += len(block) + 1
+
+    tail_parts: list[str] = []
+    used = 0
+    for block in reversed(blocks):
+        if used + len(block) + 1 > tail_quota:
+            break
+        tail_parts.append(block)
+        used += len(block) + 1
+    tail_parts.reverse()
+
+    dropped = len(blocks) - len(head_parts) - len(tail_parts)
+    gap = ""
+    if dropped > 0:
+        gap = "\n[... 中间省略 %d 条较早执行记录 ...]\n" % dropped
+
+    text = COMPACT_HEADER + "\n".join(head_parts) + gap + "\n".join(tail_parts)
+    if len(text) > limit:
+        text = text[:limit]
+    return [{"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": text}]}] + tail
 
 
 def _hard_fold(items: list) -> list | None:
