@@ -177,6 +177,24 @@ export interface AuthFlowSpec {
     path: string
     body?: () => Record<string, unknown>
   }
+  /**
+   * 浏览器授权：取消（可选）。
+   *
+   * 声明了就在「关抽屉 / 换方式 / 重新发起」时调一次，让服务端立刻收掉会话
+   * （浏览器进程、上游连接池都是一个会话一份）。没声明就只能靠服务端 TTL。
+   */
+  cancel?: {
+    path: string
+    query?: (session: Record<string, unknown>) => Query
+    body?: (session: Record<string, unknown>) => Record<string, unknown>
+  }
+  /**
+   * 发起授权后，前端要不要自己 `window.open` 登录地址。
+   *
+   * 服务端自己开了独立浏览器（回执 `opened: true`）时必须为 false，
+   * 否则会多弹一个默认浏览器标签页。
+   */
+  autoOpenUrl?: boolean
 }
 
 export interface AuthFallbackForm {
@@ -301,6 +319,24 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
     begin: { path: '/api/codar/auth/begin' },
     poll: { path: '/api/codar/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
     fallback: { kind: 'password', path: '/api/codar/auth/password', body: (form) => ({ username: form.username.trim(), password: form.password }) },
+  },
+  bohrium: {
+    kind: 'browser',
+    // 服务端起一个独立 profile 的 Edge/Chrome（带调试端口），poll 用 CDP 读
+    // Cookie 里的 brmToken；登录成功后服务端直接写号池，前端判定 authorized。
+    begin: { path: '/api/bohrium/auth/start' },
+    poll: {
+      path: '/api/bohrium/auth/poll',
+      query: (session) => ({
+        session: String(session.session || session.auth_id || session.id || ''),
+      }),
+    },
+    cancel: {
+      path: '/api/bohrium/auth/cancel',
+      query: (session) => ({ session: String(session.session || '') }),
+    },
+    // 服务端已经弹了独立浏览器窗口：前端不要再开标签页。
+    autoOpenUrl: false,
   },
 }
 
@@ -642,6 +678,24 @@ export function pollBrowserAuth(
   const flow = flowOf(spec)
   if (!flow?.poll) return Promise.reject(new Error(tr('add.phone.noBrowser')))
   return http('GET', flow.poll.path, { query: flow.poll.query ? flow.poll.query(session) : {} })
+}
+
+/**
+ * 取消当前授权会话（尽力而为）。
+ *
+ * 没声明 `cancel` 的平台直接返回 —— 那不叫失败，是它只靠服务端 TTL 回收。
+ * 调用方不要 await 它的失败：用户点取消时，网络抖一下不该弹错误。
+ */
+export function cancelBrowserAuth(
+  spec: PlatformAddSpec | null | undefined,
+  session: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const cancel = flowOf(spec)?.cancel
+  if (!cancel) return Promise.resolve({ ok: true, canceled: false })
+  return http('POST', cancel.path, {
+    query: cancel.query?.(session),
+    body: cancel.body ? cancel.body(session) : {},
+  })
 }
 
 export function submitAuthFallback(

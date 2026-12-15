@@ -26,6 +26,7 @@ import {
   authStepIndex,
   beginBrowserAuth,
   beginManualAuth,
+  cancelBrowserAuth,
   countryCodes,
   defaultVerify,
   flowOf,
@@ -120,6 +121,7 @@ const title = computed(() =>
 )
 
 function close(): void {
+  cancelAuthSession()
   emit('update:show', false)
 }
 
@@ -647,7 +649,20 @@ async function onSubmitAuthFallback(): Promise<void> {
   }
 }
 
+/**
+ * 取消当前授权会话（尽力而为）：关抽屉 / 重新发起 / 换方式时先放掉上一条。
+ * 已经授权的会话不再取消（入池成功后再调一次没意义）。
+ */
+function cancelAuthSession(): void {
+  const session = authSession.value
+  const id = String(session.session || session.sid || session.auth_id || '')
+  if (!id || authView.value.state === 'authorized') return
+  // fire-and-forget：取消失败不该弹错误打断用户
+  void cancelBrowserAuth(props.spec, { ...session }).catch(() => undefined)
+}
+
 async function onBeginAuth(): Promise<void> {
+  cancelAuthSession()
   stopAuthPoll()
   const generation = authGeneration
   authBusy.value = true
@@ -663,7 +678,9 @@ async function onBeginAuth(): Promise<void> {
     // 手机端别指望 window.open：`await` 之后用户手势已经丢了，WebView 的
     // `onCreateWindow` 会直接拒掉（点了没反应）。壳里交给下面那个
     // `<a :href>` 的同窗口跳转 → `shouldOverrideUrlLoading` → 系统浏览器。
-    if (!androidShell && view.url && !view.qrImage) {
+    // 服务端自己开了独立浏览器（回执 opened / autoOpenUrl:false）时不要再开标签页。
+    if (!androidShell && view.url && !view.qrImage && payload.opened !== true
+        && flowOf(props.spec)?.autoOpenUrl !== false) {
       try {
         window.open(view.url, '_blank', 'noopener,noreferrer')
       } catch {
@@ -805,6 +822,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  cancelAuthSession()
   stopAuthPoll()
   stopCountdown()
 })
