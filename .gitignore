@@ -385,3 +385,10 @@ temp/
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
+
+# 星驰：封号处置 / 边封边蹬 / 余额语义 的回归用例（2026-12-16 合家侧主线时补）
+!/admin/platform/xingchi/tests/conftest.py
+!/admin/platform/xingchi/tests/test_autofill.py
+!/admin/platform/xingchi/tests/test_balance_and_checkin.py
+!/admin/platform/xingchi/tests/test_cache_and_classify.py
+!/admin/platform/xingchi/tests/test_contract.py
