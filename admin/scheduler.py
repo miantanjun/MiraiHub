@@ -2292,6 +2292,16 @@ _TASK_SCHEDULE_META = {
     # 周期必须是 30 分钟：窗口宽 50 分钟，间隔 30 分钟保证每小时两跳里
     # 至少有一跳落在某个账号的 [`到点`, 09:40] 区间内，不会漏签。
     "xingchi_rewards": ("星驰签到/转盘/宝箱", 30),
+    # 玻尔·科学空间：每日任务 = club 每日 + 积分领取 + 新手任务，一天一轮；
+    # 每周/长期没有独立上游接口，按天兜住半途失败即可（跑空是幂等 no-op）。
+    "bohrium_checkin": ("每日任务（积分/club/新手）", 1440),
+    "bohrium_daily_tasks": ("每日任务", 1440),
+    "bohrium_weekly_tasks": ("每周任务", 1440),
+    "bohrium_longterm_tasks": ("长期任务", 720),
+    "bohrium_keepalive": ("续签保活", 360),
+    "bohrium_protect": ("账号保护检查", 720),
+    "bohrium_refresh_quota": ("刷新额度", 60),
+    "bohrium_sync_models": ("同步模型与倍率", 360),
 }
 
 #: 已被新任务**完全覆盖**的旧任务：`(旧任务, 新任务)`。
