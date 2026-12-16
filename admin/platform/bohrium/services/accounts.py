@@ -222,6 +222,155 @@ def import_record(db: Session, record: dict) -> tuple[Account, bool]:
     return account, is_new
 
 
+def _records_of_text(text: str) -> list[dict]:
+    """把导入原文拆成记录列表（JSON 数组 / 单对象 / JSONL 都认）。
+
+    与 `admin/routers/accounts.py:_parse_backup_records` 同口径，但这里要额外
+    认一种「裸 token 行」：`brmToken=xxx`、`Bearer xxx`、或直接的 JWT 串。
+    玻尔备份未必是 JSON —— 用户从 DevTools 复制 Cookie 粘进来是最常见的用法。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    parsed = None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        return [r for r in parsed if isinstance(r, dict)]
+    if isinstance(parsed, dict):
+        # 整份备份导出成 {"accounts": [...]} 时也要能认。
+        for key in ("accounts", "items", "records", "data"):
+            nested = parsed.get(key)
+            if isinstance(nested, list):
+                return [r for r in nested if isinstance(r, dict)]
+        return [parsed]
+    out: list[dict] = []
+    for line in raw.splitlines():
+        line = line.strip().rstrip(",")
+        if not line or line in ("[", "]"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            out.append(obj)
+            continue
+        # 裸 token：`brmToken=...` / `Bearer ...` / JWT 本体
+        token = line
+        explicit = False
+        if token.lower().startswith("brmtoken="):
+            token = token.split("=", 1)[1]
+            explicit = True
+        elif token.lower().startswith("bearer "):
+            token = token[7:]
+            explicit = True
+        token = token.split(";")[0].strip().strip('"').strip("'")
+        # 带显式前缀（brmToken= / Bearer）一律认；不带前缀只认 JWT 形态，
+        # 否则随手粘一行说明文字也会被当成凭证去打上游。
+        if token and (explicit or (token.count(".") == 2 and len(token) > 40)):
+            out.append({"token": token})
+    return out
+
+
+def _record_token(record: dict) -> str:
+    """从一条记录里挖出 brmToken。
+
+    兼容三种形态：直接 `token`/`brm_token`、整条 Cookie 串、以及网关导出的
+    `credential`/`auth_json` 嵌套。
+    """
+    if not isinstance(record, dict):
+        return ""
+    for key in ("token", "brm_token", "brmToken"):
+        value = str(record.get(key) or "").strip()
+        if value:
+            return value[7:].strip() if value.lower().startswith("bearer ") else value
+    for key in ("cookie", "raw_cookie", "text"):
+        raw = str(record.get(key) or "")
+        for part in raw.replace(";", "\n").splitlines():
+            item = part.strip()
+            if item.startswith("brmToken="):
+                return item.split("=", 1)[1].strip()
+    for key in ("credential", "auth_json", "auth"):
+        nested = record.get(key)
+        if isinstance(nested, dict):
+            found = _record_token(nested)
+            if found:
+                return found
+        elif isinstance(nested, str) and nested.strip().startswith("{"):
+            try:
+                found = _record_token(json.loads(nested))
+            except ValueError:
+                found = ""
+            if found:
+                return found
+    return ""
+
+
+def import_batch(db: Session, text: str, *, verify: bool = True) -> dict:
+    """批量导入（`/api/accounts/import-async` 走这里）。
+
+    为什么必须补这个函数：通用导入路由靠 `_platform_import_module()` 的白名单
+    分发，**表里没有 bohrium ⇒ 一律 400「不支持的导入平台」**；而 `import_batch`
+    这个属性不存在时，连「原文兜底」分支也走不到。家侧只实现了
+    `import_record`，于是「导入账号 JSON」在玻尔上根本不通 —— 用户看到的就是
+    「无法导入账号 json」。
+
+    `verify` 语义与其它平台一致：True 时真调上游确认 token 可用（`verify_token`
+    打 `/bohrapi/v1/ak/list`），False 只做结构校验（导入自家备份时用）。
+    """
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0, "errors": ["没有提供任何凭证"]}
+    records = _records_of_text(text)
+    if not records:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0, "total": 0,
+                "errors": ["没有解析出任何账号记录（应为 brmToken / JSON / JSONL）"]}
+    added = updated = failed = 0
+    errors: list[str] = []
+    seen: set[str] = set()
+    for record in records:
+        token = _record_token(record)
+        if not token:
+            failed += 1
+            if len(errors) < 200:
+                errors.append("缺少 brmToken（记录需含 token / brm_token / Cookie）")
+            continue
+        # 同一批里重复的 token 不去重就会白跑一次上游校验。
+        fingerprint = key_identity(token)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        if verify and not client.verify_token(token):
+            failed += 1
+            if len(errors) < 200:
+                errors.append("登录态无效或已过期（brmToken 未通过上游校验）")
+            continue
+        payload = dict(record)
+        payload["token"] = token
+        if not payload.get("name"):
+            claims = client.token_claims(token)
+            identity = (claims.get("identity") or {}) if isinstance(claims, dict) else {}
+            user_id = str(identity.get("userId") or "")
+            if user_id:
+                payload["name"] = "Bohrium %s" % user_id
+        try:
+            _, is_new = import_record(db, payload)
+        except (ValueError, client.UpstreamError) as exc:
+            failed += 1
+            if len(errors) < 200:
+                errors.append(str(exc)[:160])
+            continue
+        added += 1 if is_new else 0
+        updated += 0 if is_new else 1
+    return {"ok": failed == 0 or (added + updated) > 0,
+            "added": added, "updated": updated, "failed": failed,
+            "total": len(records), "errors": errors}
+
+
 # ---------------------------------------------------------------------------
 # 额度
 # ---------------------------------------------------------------------------

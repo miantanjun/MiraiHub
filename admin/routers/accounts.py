@@ -114,6 +114,21 @@ def _parse_backup_records(text: str) -> list[dict]:
     return out
 
 
+def _verify_kwargs(mod, verify: bool) -> dict:
+    """按平台 `import_batch` 的实际签名决定要不要传 `verify`。
+
+    用签名探测而不是写死平台名：只有声明了 `verify` 的平台才会收到它，
+    其余平台（`import_batch(db, text)` 两参形态）行为完全不变。
+    """
+    try:
+        import inspect as _inspect
+
+        params = _inspect.signature(mod.import_batch).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"verify": bool(verify)} if "verify" in params else {}
+
+
 def _platform_import_module(storage: str):
     """懒加载非 WorkBuddy 平台的 import_batch 函数（避免顶层循环依赖）。"""
     mapping = {
@@ -126,6 +141,8 @@ def _platform_import_module(storage: str):
         "wps_lingxi": "admin.platform.wps_lingxi.services.accounts",
         # 星驰：纯 API Key 平台，text 里一行一个 sk- key 即可（import_batch 自带解析）
         "xingchi": "admin.platform.xingchi.services.accounts",
+        # 玻尔：凭证是 brmToken，text 可以是 JSON / JSONL / 裸 token / Cookie 串
+        "bohrium": "admin.platform.bohrium.services.accounts",
     }
     modname = mapping.get((storage or "").lower())
     if not modname:
@@ -265,6 +282,47 @@ def _reject_non_credential(auth_json: str) -> dict:
             "step": "validate",
         })
     return check.meta
+
+
+def _bohrium_token_of(auth_json: str) -> str:
+    """`auth_json` 若是 Bohrium 的 brmToken 形态，返回 token；否则空串。
+
+    判据刻意收紧到「明确标了 Bohrium」或「裸 brmToken」，避免把 WorkBuddy
+    的授权 JSON 误抢到这个分支（那条路的字段是 `auth`/`account`）：
+      · `{"platform": "bohrium", "token": "..."}`（导出/备份原样粘贴）
+      · `{"brm_token": "..."}` / `{"token": "brmToken=..."}`
+      · 整条 Cookie `brmToken=...; ...`
+    """
+    raw = (auth_json or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("brmToken="):
+        return raw.split("=", 1)[1].split(";")[0].strip()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    declared = str(data.get("platform") or data.get("storage") or "").lower()
+    has_bohrium_field = bool(data.get("brm_token") or data.get("brmToken"))
+    if declared and declared != "bohrium" and not has_bohrium_field:
+        return ""
+    token = str(data.get("brm_token") or data.get("brmToken") or data.get("token") or "").strip()
+    had_prefix = False
+    if token.lower().startswith("brmtoken="):
+        token = token.split("=", 1)[1].split(";")[0].strip()
+        had_prefix = True
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not token:
+        return ""
+    # 没声明平台时，只认「有 brm_token 字段」或「带 brmToken= 前缀」或
+    # 「三层点分 JWT」—— WorkBuddy 的 token 走 auth.accessToken，不会撞上。
+    if not declared and not has_bohrium_field and not had_prefix:
+        if token.count(".") != 2 or len(token) < 40:
+            return ""
+    return token
 
 
 def _decode_or_400(auth_json: str) -> str:
@@ -632,6 +690,23 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
         total = len(body.items)
         key = "account-import:workbuddy"
     else:
+        # 非 WB 平台：前端有时按 items 提交（能勾选、能预览），有时直接给
+        # text（粘贴原文 / 备份文件）。只认 text 会让「勾选后导入」变成
+        # 400「没有提供任何账号凭证」—— 前端明明列了 N 条可导入项。
+        # 这里把 items 等价转成 JSONL 原文，下游 import_batch 口径不变。
+        if not (body.text or "").strip() and body.items:
+            lines = []
+            for item in body.items:
+                if not isinstance(item, dict):
+                    continue
+                raw = item.get("auth_json")
+                if isinstance(raw, str) and raw.strip():
+                    lines.append(raw.strip())
+                elif raw is not None:
+                    lines.append(json.dumps(raw, ensure_ascii=False))
+                else:
+                    lines.append(json.dumps(item, ensure_ascii=False))
+            body.text = "\n".join(lines)
         if not body.text or not body.text.strip():
             raise HTTPException(status_code=400, detail="没有提供任何账号凭证")
         # 用记录数而不是行数：单行 JSON 数组如果按行计数会得到 1，
@@ -693,7 +768,13 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                     raw_text = (body.text or "").strip()
                     if raw_text and hasattr(mod, "import_batch"):
                         try:
-                            part = mod.import_batch(db, raw_text) or {}
+                            # ⛔ 这条兜底路径也必须尊重 `verify`：玻尔/灵犀这类
+                            # 「凭证不是 JSON」的平台全都从这里进，漏传就等于用户
+                            # 取消勾选「导入时校验」后仍在逐条打上游，弱网下整批
+                            # 失败（实测：brmToken 裸串 + verify=false 仍报
+                            # 「未通过上游校验」）。
+                            part = mod.import_batch(
+                                db, raw_text, **_verify_kwargs(mod, bool(body.verify))) or {}
                         except Exception as exc:  # noqa: BLE001 - 单批失败要如实回
                             return {"ok": False, "added": 0, "updated": 0,
                                     "failed": 0, "total": 0,
@@ -722,15 +803,23 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
                 try:
                     import inspect as _inspect
 
-                    _supports_progress = "on_progress" in _inspect.signature(
-                        mod.import_batch).parameters
+                    _params = _inspect.signature(mod.import_batch).parameters
+                    _supports_progress = "on_progress" in _params
+                    # `verify` 同理：声明了就按用户选择传，没声明就别硬塞
+                    # （某些平台 import_batch 只收 (db, text)）。
+                    _supports_verify = "verify" in _params
                 except (TypeError, ValueError):
                     _supports_progress = False
+                    _supports_verify = False
                 for start in range(0, len(records), chunk_size):
                     chunk = "\n".join(
                         json.dumps(r, ensure_ascii=False)
                         for r in records[start:start + chunk_size])
                     kwargs = {}
+                    if _supports_verify:
+                        # 用户取消勾选「导入时校验」时要真的跳过上游探活，
+                        # 否则「刚导出的备份」在弱网/上游抖动时整批失败。
+                        kwargs["verify"] = bool(body.verify)
                     if _supports_progress:
                         def _on_progress(done, total, note=""):
                             job.set_done(
@@ -1464,6 +1553,24 @@ def clear_account_cooldown(acc_id: int,
 
 @router.post("")
 def add_account(body: AccountIn, _: bool = Depends(require_admin), db: Session = Depends(get_db)):
+    # 玻尔（Bohrium）的凭证不是客户端授权 JSON，而是 `brmToken`：先给它的
+    # 专属分支让路，否则下面两道 WB 校验会把它当垃圾拒掉，用户在
+    # 「添加账号 → 手动添加」里贴什么都 400。
+    bohrium_token = _bohrium_token_of(body.auth_json)
+    if bohrium_token:
+        from admin.platform.bohrium.services import accounts as bohrium_accounts
+
+        record = {"token": bohrium_token}
+        if body.name:
+            record["name"] = body.name
+        try:
+            account, created = bohrium_accounts.import_record(db, record)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"id": int(account.id or 0), "name": account.name,
+                "ok": True, "duplicated": not created, "verified": True,
+                "balance_remain": int(account.balance_remain or 0)}
+
     body.auth_json = _decode_or_400(body.auth_json)
     # 第一道：只收「auth 之后的授权 JSON」，非凭证一律 400
     _reject_non_credential(body.auth_json)

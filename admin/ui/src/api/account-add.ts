@@ -961,7 +961,12 @@ export function importStorageOf(spec: PlatformAddSpec | null | undefined): strin
 /** 导入方式说明（WB 走 items，其余平台走原文 text）。 */
 export function importModeOf(spec: PlatformAddSpec | null | undefined): 'items' | 'text' {
   const storage = importStorageOf(spec)
-  return storage === 'workbuddy' || storage === 'codebuddy' ? 'items' : 'text'
+  if (storage === 'workbuddy' || storage === 'codebuddy') return 'items'
+  // 玻尔：凭证是一条 `{"token": "brmToken…"}`，前端预览能逐条解析、
+  // 后端 import_batch 也接受 items 序列化后的文本。走 items 才能用上
+  // 「解析预览 + 勾选」，走 text 会退化成「整段原文直接丢给后端」。
+  if (storage === 'bohrium') return 'items'
+  return 'text'
 }
 
 /** 导入时是否跳过上游验证（只允许「刚导出的备份」场景）。 */
