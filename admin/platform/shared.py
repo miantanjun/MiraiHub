@@ -1087,7 +1087,8 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                  error_kind: str = "", client_ip: str = "", use_case: str = "",
                  seq: int = 0, ttfb_ms: int | None = None,
                  latency_ms: int | None = None, reasoning_effort: str = "",
-                 deduct: bool = True, charge_key: bool | None = None) -> int | None:
+                 deduct: bool = True, charge_key: bool | None = None,
+                 diagnostic: dict | None = None) -> int | None:
     """写一条带 `platform` 的用量日志，并扣 Key/账号额度。
 
     这是「用量日志里看不到 Qoder/Loomy」的直接修复点：两个网关以前根本没写。
@@ -1178,7 +1179,12 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                        client_ip=client_ip or "", use_case=use_case or "",
                        reasoning_effort=reasoning_effort or "",
                        seq=seq, ttfb_ms=ttfb_ms, latency_ms=latency_ms,
-                       error_kind=error_kind or "")
+                       error_kind=error_kind or "",
+                       # 请求级诊断（finish_reason / 是否只有思考链 / 是否流式）。
+                       # 玻尔网关的 `_bill` 会传这个参数；签名缺它时每次调用都
+                       # 抛 TypeError「Bohrium 记账失败」，账一条都落不了库。
+                       diagnostic_json=(json.dumps(diagnostic, ensure_ascii=False)
+                                        if diagnostic else None))
         db.add(log)
         db.commit()
         # **平台链路也要把请求详情挂到这条账上**。
