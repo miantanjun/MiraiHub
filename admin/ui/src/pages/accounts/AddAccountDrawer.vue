@@ -893,7 +893,7 @@ function submit(): void {
         class="hidden-input"
         type="file"
         multiple
-        accept=".info,.json,.txt,application/json,text/plain"
+        accept=".info,.json,.jsonl,.ndjson,.txt,.csv,.bak,.log,application/json,application/x-ndjson,text/plain"
         @change="onImportFilesPicked"
       />
       <ul v-if="importFiles.length" class="acc-files">
